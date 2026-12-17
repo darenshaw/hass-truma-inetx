@@ -125,6 +125,7 @@ PARAM_VALIDATION = {
     "WaterHeating.BoostMode": [0, 1],
     "WaterHeating.FasterHeatingMode": [0, 1],
     "EnergySrc.DieselLevel": [0, 1],
+    "EnergySrc.GasLevel": [0, 1],
     "EnergySrc.ElectricLevel": [0, 1, 2],
     "Switches.FreshWaterPump": [0, 1],
     "FreshWater.Autofill": [0, 1],
@@ -473,8 +474,22 @@ class Bus:
                     unavailable.append(str(value))
             if names:
                 meta["enum"] = names
-            if unavailable:
-                meta["enum_unavailable"] = unavailable
+                # Availability is overwritten only by a frame that states it:
+                # at least one element carrying the panel's ``a`` flag. A
+                # name-only enum says nothing about availability, and
+                # ``element.get("a", True)`` reads an absent flag as
+                # "available" -- harmless while this key was only written when
+                # a restriction existed, destructive once it is written
+                # unconditionally, because it would erase a standing
+                # restriction and offer a mode this vehicle cannot produce.
+                # Every enum fixture in this repo carries ``a`` on every
+                # element, and #34's own tightening arrived live, which it
+                # could not have done without the flag -- but no wire enum has
+                # ever been captured, so absence is treated as silence.
+                if any(
+                    "a" in element for element in elements if isinstance(element, dict)
+                ):
+                    meta["enum_unavailable"] = unavailable
 
         if not meta:
             return False

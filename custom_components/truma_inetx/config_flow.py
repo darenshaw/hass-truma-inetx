@@ -8,6 +8,7 @@ advertised name and the address is treated as a mutable connection detail.
 
 from __future__ import annotations
 
+import time
 from functools import partial
 from typing import Any
 
@@ -19,8 +20,10 @@ from homeassistant.components.bluetooth import (
     async_discovered_service_info,
 )
 from homeassistant.config_entries import (
+    SOURCE_BLUETOOTH,
     SOURCE_RECONFIGURE,
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
@@ -31,18 +34,45 @@ from .bt import (
     advert_name,
     any_panel_named,
     async_known_name,
+    async_panel_advertising,
     async_resolve_device,
     async_sweep_for_names,
     async_sweep_for_names_soon,
+    async_wait_until_heard,
+    connectable_scanners,
+    describe_scan_modes,
     is_panel_advert,
+    note_named,
+    scan_mode_report,
+    warn_about_names,
 )
-from .const import DOMAIN, LOGGER
+from .const import DOMAIN, LOGGER, describe_scan_modes
 from .coordinator import CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL
-from .pairing import ensure_bonded
+from .pairing import async_host_bond_state, ensure_bonded
+
+# One card per Home Assistant run explaining a panel that is heard but cannot be
+# named, and the flag that keeps it to one. The address rotates every quarter of
+# an hour, so a card keyed on the advertisement would reappear seconds after
+# being dismissed; the notice is therefore keyed on nothing and shown once.
+_UNNAMED_NOTICE = "unnamed_notice_shown"
+_UNNAMED_UNIQUE_ID = f"{DOMAIN}-unnamed"
 
 # How long the pairing step busy-loops Pair() while the panel is in add-device
 # mode before reporting failure.
 _PAIR_TIMEOUT = 60.0
+
+# How long the pairing step waits for the panel to be heard *before* spending
+# that attempt. A host with a radio but a quiet panel used to spend the full
+# timeout dialling an address from the cache and then blame the panel; eight
+# seconds is enough for the panel's 15-s-in-60 advert rhythm to answer.
+_PREFLIGHT_WAIT = 8.0
+
+# Offered on the pairing step *after* a failed attempt. Ticking it is the only
+# way an existing bond on this host is ever removed: the panel refuses an
+# unarmed attempt and a forgotten key identically, so the code cannot tell them
+# apart and must not guess. The user can -- they know whether the panel's
+# add-device screen was up.
+CONF_FORGET_BOND = "forget_bond"
 
 
 class TrumaOptionsFlow(OptionsFlow):
@@ -70,6 +100,35 @@ class TrumaOptionsFlow(OptionsFlow):
         )
 
 
+# How long a session that came up counts as proof that the bond works. The
+# coordinator also says whether one is live right now; this window covers the
+# minutes either side of a drop, because a panel that answered 30 s ago has not
+# forgotten us. Kept short on purpose: past it the honest answer is "we do not
+# know", and not knowing means the attempt is allowed to run.
+BOND_PROVEN_WINDOW = 300.0
+
+
+def bond_is_proven(entry: ConfigEntry | None, now: float | None = None) -> bool:
+    """Whether this entry's bond is demonstrably carrying traffic.
+
+    The only solid thing this host knows about the pair
+    (``research/truma-reconfigure-damage.md`` §2): a bond that is carrying a
+    session right now -- or was a few minutes ago -- is not half-held, whatever
+    ``Device1.Paired`` says. That property cannot tell a complete record from the
+    signature-only one BlueZ still calls "Paired", so it is deliberately not
+    consulted here.
+    """
+    coordinator = getattr(entry, "runtime_data", None)
+    if coordinator is None:
+        return False
+    if getattr(coordinator, "session_live", False):
+        return True
+    last = getattr(coordinator, "last_session_ok_at", None)
+    if not last:
+        return False
+    return (now or time.time()) - last <= BOND_PROVEN_WINDOW
+
+
 class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Truma iNet X."""
 
@@ -88,6 +147,12 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
         # The panel being added, resolved before the pairing step.
         self._name: str | None = None
         self._address: str | None = None
+        # The address of a panel that was heard but could not be named, kept for
+        # the notice step's description.
+        self._unnamed_address: str | None = None
+        # Why the last attempt was refused before it started, kept so the
+        # refusal screen can re-render itself without re-deriving it.
+        self._refusal: str | None = None
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -123,9 +188,43 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
             discovery_info.address
         )
         if name is None:
+            # Nothing on air carries a name, and none is remembered. Ask the
+            # panel itself -- but only when there is no Truma entry at all:
+            # with one configured, a nameless advertisement is most likely our
+            # own panel (bonded, hence unnameable on a passive scan), and a
+            # second card plus a second dialler would both be worse than the
+            # wait. A first pairing is the case this exists for.
             async_sweep_for_names_soon(self.hass)
+            # Say why, in words that name the layer: a user cannot guess that
+            # the reason is a scan mode, and the log is where they look.
+            warned = warn_about_names(hass=self.hass, address=discovery_info.address, info=discovery_info)
+            # The log is not where a user looks. If the reason is one waiting
+            # cannot fix -- a scanner pinned passive -- offer a card that says
+            # the panel was heard and why it cannot be added.
+            if warned and await self._async_offer_unnamed_notice():
+                self._unnamed_address = discovery_info.address.upper()
+                return await self.async_step_unnamed()
             return self.async_abort(reason="awaiting_name")
-        await self.async_set_unique_id(name)
+        # One panel, one card -- and the card follows the address that is on air.
+        #
+        # The RPA rotates roughly every 15 minutes, and every rotation arrives
+        # here as a *new* flow keyed on the same stable name. With the default
+        # `raise_on_progress=True` this new flow aborted itself against the older
+        # card's unique_id -- *after* Home Assistant had already recorded the
+        # match for the new address (BluetoothMatcherIndex.match_domains fires
+        # once per address until that address disappears), so the new address's
+        # one discovery trigger was spent on a flow that died on arrival. The old
+        # card then went on pointing at an address that was no longer on air;
+        # when it expired (195 s, plus up to 300 s until the manager's
+        # unavailable tick) core dismissed the card and nothing replaced it until
+        # the panel rotated *again* -- up to another quarter of an hour with no
+        # way to add the panel. So take the unique_id unconditionally and retire
+        # the older card instead, which leaves exactly one card, always at the
+        # address the panel is advertising now.
+        await self.async_set_unique_id(name, raise_on_progress=False)
+        withdraw = self._async_retire_older_cards(name, discovery_info.address)
+        if withdraw is not None:
+            return self.async_abort(reason=withdraw)
         # The RPA rotates roughly every 15 minutes and every rotation lands
         # here with a new address. `reload_on_update` defaults to True, which
         # reloaded the whole config entry on each one -- tearing down and
@@ -139,6 +238,7 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
             updates={CONF_ADDRESS: discovery_info.address},
             reload_on_update=False,
         )
+        note_named(self.hass, discovery_info.address)
         self._discovery_info = discovery_info
         # The name the flow was keyed on, not the one the advertisement
         # carried: those differ whenever the advert had none and BlueZ
@@ -149,6 +249,86 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
         self.context["title_placeholders"] = {"name": name}
         return await self.async_step_confirm()
 
+    async def async_step_unnamed(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """A panel is heard and cannot be named: say so, and say why.
+
+        The alternative -- aborting -- is indistinguishable from the integration
+        never hearing the panel at all, which is exactly how issue #6 spent weeks
+        being diagnosed as "not supported" when the panel was in range the whole
+        time. Nothing is offered to add here, because there is nothing to key an
+        entry on; this card exists to turn silence into a diagnosis, and it
+        closes with **OK**.
+        """
+        if user_input is not None:
+            return self.async_abort(reason="awaiting_name")
+        self._set_confirm_only()
+        return self.async_show_form(
+            step_id="unnamed",
+            description_placeholders={
+                "address": self._unnamed_address or "",
+                "scanners": describe_scan_modes(self.hass),
+            },
+        )
+
+    async def _async_offer_unnamed_notice(self) -> bool:
+        """Whether to show that card now: once per run, and never when configured.
+
+        Two reasons for the two conditions. *Once per run*: the panel's address
+        rotates every ~15 minutes and its advertisement arrives a few times a
+        second, so a card keyed on it would come back seconds after a dismissal;
+        the notice is a statement about the host's scanner, and one per boot is
+        the whole of its value. *Never when configured*: with a Truma entry in
+        place, a nameless advert is most likely that panel (a bonded panel stops
+        answering scan requests), and telling its owner it cannot be named would
+        be alarming and wrong.
+        """
+        if self._async_current_ids():
+            return False
+        gate = self.hass.data.setdefault(DOMAIN, {})
+        if gate.get(_UNNAMED_NOTICE):
+            return False
+        # Set before the card is shown, not after: the flow can be dismissed,
+        # reloaded or replaced, and the flag must survive all of that for the
+        # "once" in "once per run" to mean anything.
+        gate[_UNNAMED_NOTICE] = True
+        await self.async_set_unique_id(_UNNAMED_UNIQUE_ID, raise_on_progress=True)
+        self._abort_if_unique_id_configured()
+        return True
+
+    def _async_retire_older_cards(self, name: str, address: str) -> str | None:
+        """Abort an older discovery card for this panel; ``None`` means carry on.
+
+        The newest advertisement owns the card because it is the only one that
+        can be dialled (see :meth:`async_step_bluetooth`). Two kinds of flow are
+        never retired, and in both cases this flow withdraws instead:
+
+        * a card the user has pressed Submit on -- Home Assistant marks it
+          ``dismiss_protected`` precisely so discovery cannot pull the device
+          away mid-pairing, and the panel goes quiet during arming anyway;
+        * a manual "Add integration" flow, which is a user in the middle of
+          choosing. Taking that panel away would be worse than one rotation of
+          waiting.
+        """
+        for flow in self._async_in_progress(
+            include_uninitialized=True, match_context={"unique_id": name}
+        ):
+            context = flow["context"]
+            if (
+                context.get("source") != SOURCE_BLUETOOTH
+                or context.get("dismiss_protected")
+            ):
+                return "card_in_progress"
+            LOGGER.debug(
+                "Truma %s: the card at %s is stale, replaced by the one at %s",
+                name,
+                getattr(flow.get("init_data"), "address", "?"),
+                address,
+            )
+            self.hass.config_entries.flow.async_abort(flow["flow_id"])
+        return None
+
     async def async_step_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -157,12 +337,55 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
         assert self._name is not None
         if user_input is not None:
             self._address = self._discovery_info.address
+            # The card can outlive the address it was created with -- a
+            # protected card is deliberately not replaced on a rotation, so the
+            # user may press Submit on an advertisement one rotation old.
+            await self._async_refresh_address()
             return await self.async_step_pair()
         self._set_confirm_only()
         return self.async_show_form(
             step_id="confirm",
             description_placeholders={"name": self._name},
         )
+
+    async def _async_refresh_address(self) -> None:
+        """Dial the address the panel is advertising now, not the card's.
+
+        Only the *pairing loop* re-resolves by name on every pass of its
+        rotation (``pairing.ensure_bonded``); what this fixes is the one place
+        that dials blind -- the pre-dial BlueZ bond, ``_ensure_bonded_bluez(name,
+        address, ...)``, and the key the live link is handed to the coordinator
+        under. Both took the address captured when the card was created.
+
+        Replacing that address unconditionally would be wrong in the other
+        direction: after a bond the panel advertises a *phantom* RPA beside the
+        live one, and "freshest" prefers the phantom (pairing.py's rotation
+        exists for exactly that). So the rule is narrow -- if the card's address
+        is still being advertised, keep it; only when it has gone silent and
+        something else with this name is on air does the newer one win. Silence
+        with nothing to replace it means keep: the pairing loop will wait for an
+        address rather than dial a guess.
+        """
+        if self._name is None:
+            return
+        heard = [
+            info
+            for info in async_discovered_service_info(self.hass)
+            if is_panel_advert(info)
+            and (advert_name(info) or "").upper() == self._name.upper()
+        ]
+        if not heard:
+            return
+        if (self._address or "").upper() in {info.address.upper() for info in heard}:
+            return
+        newest = max(heard, key=lambda info: getattr(info, "time", 0.0))
+        LOGGER.debug(
+            "Truma %s: the address rotated while the card was open (%s -> %s)",
+            self._name,
+            self._address,
+            newest.address,
+        )
+        self._address = newest.address.upper()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -216,6 +439,7 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
             name = advert_name(info) or await async_known_name(info.address)
             if name is None or name in configured_names:
                 continue
+            note_named(self.hass, info.address)
             # dedupe by stable name; keep the most recent advertisement
             self._discovered[name] = info
 
@@ -239,7 +463,79 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         assert self._name is not None and self._address is not None
         errors: dict[str, str] = {}
+        forget_bond = bool((user_input or {}).get(CONF_FORGET_BOND))
+        # Read *before* the entry is unloaded: unloading drops the session, and
+        # with it BlueZ's device object, which would turn "this host has no
+        # bond" into "cannot tell".
+        host_had_no_bond = False
+        if (
+            user_input is not None
+            and self.source == SOURCE_RECONFIGURE
+            and self._name
+            and self._address
+        ):
+            host_had_no_bond = (
+                await async_host_bond_state(
+                    self._name, self._address, self._connectable_adapter_path()
+                )
+                is False
+            )
+        if (
+            user_input is not None
+            and not forget_bond
+            and self.source == SOURCE_RECONFIGURE
+            and bond_is_proven(self._get_reconfigure_entry())
+        ):
+            # Measured on the van 2026-10-25 (0.9.0b37): this exact press unloaded
+            # the entry, called Pair() -- which BlueZ answered without putting a
+            # single SMP frame on air -- and reloaded it, for ~30 s of outage and
+            # nothing learnt. A bond carrying a session cannot be half-held, so
+            # decline here, tell the truth, and leave "Forget this host's
+            # existing bond and retry" as
+            # the way to insist.
+            LOGGER.info(
+                "Truma %s: reconfigure declined — this bond is carrying a session",
+                self._name,
+            )
+            return self.async_show_form(
+                step_id="pair",
+                errors={"base": "bond_still_working"},
+                description_placeholders={"name": self._name},
+                data_schema=vol.Schema(
+                    {vol.Optional(CONF_FORGET_BOND, default=False): bool}
+                ),
+            )
+
         if user_input is not None:
+            # Refuse, in one second, an attempt this host cannot make — before
+            # unloading the entry and before spending the timeout on it.
+            refusal = await self.async_preflight_route()
+            if refusal is not None:
+                return self._async_show_unreachable(refusal)
+
+        if user_input is not None:
+            # One dialler at a time (#33). The coordinator's reconnect loop
+            # competes with this pairing for the panel's single connection slot,
+            # and the panel refuses the flow's link while the session holds one.
+            # Measured on the van 2026-10-24: same panel, same arming, entry
+            # loaded -> every Pair() earned InProgress, cancel at 20 s, re-issue,
+            # pairing_failed at 60 s, no bond; entry unloaded -> bonded in
+            # seconds with 32 SMP frames. So unload for the attempt, and put the
+            # entry back afterwards, success or failure.
+            entry = (
+                self._get_reconfigure_entry()
+                if self.source == SOURCE_RECONFIGURE
+                else None
+            )
+            unloaded = False
+            bonded, client = False, None
+            if entry is not None and entry.state is ConfigEntryState.LOADED:
+                unloaded = await self.hass.config_entries.async_unload(
+                    entry.entry_id
+                )
+                LOGGER.debug(
+                    "Truma: entry unloaded for the pairing attempt (one dialler)"
+                )
             try:
                 bonded, client = await ensure_bonded(
                     self.hass,
@@ -247,10 +543,32 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
                     self._address,
                     adapter_path=self._connectable_adapter_path(),
                     timeout=_PAIR_TIMEOUT,
+                    may_forget_bond=forget_bond,
+                    # A configured entry already has a bond, so the panel
+                    # answers links: keep the one Home Assistant dials and bond
+                    # over it. Bonding through BlueZ instead makes a second
+                    # dialler, which is what left the panel refusing us on
+                    # 2026-10-25. A first pairing has no such evidence (#26).
+                    own_the_link=self.source == SOURCE_RECONFIGURE,
                 )
             except Exception:  # noqa: BLE001 - surface as a flow error, not a crash
                 LOGGER.exception("Truma pairing error")
                 bonded, client = False, None
+            finally:
+                # Put the entry back on failure -- but NOT when the pairing left
+                # a live link to hand over. The reload below sets the entry up
+                # *with* that link; setting it up here first dials the panel a
+                # second time and leaves the handed-off link to die in the gap.
+                # Measured on the van 2026-10-25: the coordinator logged
+                # "handed-off connection was already closed; connecting fresh"
+                # and the panel carried two links for a moment.
+                if (
+                    unloaded
+                    and entry is not None
+                    and entry.state is ConfigEntryState.NOT_LOADED
+                    and not (bonded and client is not None)
+                ):
+                    await self.hass.config_entries.async_setup(entry.entry_id)
             if bonded:
                 if client is not None:
                     # Hand the live pairing connection to the coordinator that
@@ -265,13 +583,113 @@ class TrumaConfigFlow(ConfigFlow, domain=DOMAIN):
                         self._get_reconfigure_entry(), data_updates=data
                     )
                 return self.async_create_entry(title=self._name, data=data)
-            errors["base"] = "pairing_failed"
+            # A host that held no bond before the attempt is a different case
+            # from a bond that went stale: measured on the van 2026-10-26, that
+            # state needs the panel's device list cleared *first*, then arming
+            # (status file §4q). Say so instead of burying it in the generic list.
+            errors["base"] = (
+                "pairing_failed_no_bond" if host_had_no_bond else "pairing_failed"
+            )
 
+        # The destructive option appears only alongside a failure: before the
+        # first attempt there is nothing to forget, and a success ends the flow.
         return self.async_show_form(
             step_id="pair",
             errors=errors,
+            data_schema=(
+                vol.Schema({vol.Optional(CONF_FORGET_BOND, default=False): bool})
+                if errors
+                else None
+            ),
             description_placeholders={"name": self._name},
         )
+
+    def _async_show_unreachable(self, refusal: str) -> ConfigFlowResult:
+        """Render the refusal on a step of its own.
+
+        Its own step, not the pairing step with an error on it: that step's
+        description lists "clear the panel's saved Bluetooth device list" and
+        "power-cycle the panel" as the fallback, and rendering it above *"the
+        panel is not at fault, leave its list alone"* puts two contradictory
+        instructions on one screen (seen in the UI on 2026-10-27).
+        """
+        self._refusal = refusal
+        return self.async_show_form(
+            step_id="pair_unreachable",
+            errors={"base": refusal},
+            data_schema=None,
+            description_placeholders={"name": self._name},
+        )
+
+    async def async_step_pair_unreachable(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The refusal screen. Submit re-checks, so it is not a dead end.
+
+        Home Assistant raises ``UnknownStep`` for a step_id without an
+        ``async_step_<id>`` method — measured on the van 2026-10-27: b53's
+        refusal reached a browser as *"Unknown error occurred"* because the unit
+        test mocks ``async_show_form`` and so never went through HA's step
+        validation. The screen is the only place that shows up.
+        """
+        if user_input is not None:
+            refusal = await self.async_preflight_route()
+            if refusal is None:
+                return await self.async_step_pair(None)
+            return self._async_show_unreachable(refusal)
+        if self._refusal is None:
+            return await self.async_step_pair(None)
+        return self._async_show_unreachable(self._refusal)
+
+    async def async_preflight_route(self) -> str | None:
+        """Answer *which half is wrong* before an attempt is spent on it.
+
+        Measured on the van 2026-10-27 (``research/truma-status-and-next-steps.md``
+        §4ak): with every scanner disabled, three submits each spent ~90 s in
+        ``no connectable route`` and then reported *"Could not pair with the
+        panel. Put it back into add-device mode ... clear its saved Bluetooth
+        device list ... power-cycle the panel"* — destructive instructions
+        aimed at a panel that had done nothing wrong, for a host with no radio.
+
+        Two states are decidable from here, and they need opposite advice, so
+        they are separate answers rather than one hedged sentence:
+
+        * **no connectable scanner at all** → ``no_scanner``: the host's setup;
+        * **a scanner exists but nothing has heard the panel** → ``panel_not_heard``:
+          power, range, or the panel asleep.
+
+        Anything else returns ``None`` and the attempt runs as before: a panel
+        that is heard now but has no routable address is not decidable from this
+        side, and the attempt itself is then the honest test.
+        """
+        assert self._name is not None
+        if async_resolve_device(self.hass, self._name) is not None:
+            return None
+        scanners = connectable_scanners(self.hass)
+        if scanners is not None and not scanners:
+            LOGGER.info(
+                "Truma %s: pairing not attempted — no connectable Bluetooth "
+                "scanner on this host",
+                self._name,
+            )
+            return "no_scanner"
+        if not async_panel_advertising(self.hass, self._name):
+            # Give the panel one short window to speak before answering: its
+            # advert rhythm is 15 s in every 60 s, so a quiet cache is not yet a
+            # quiet panel, and refusing on the first miss would be the same
+            # mistake in the other direction.
+            await async_wait_until_heard(
+                self.hass, self._name, timeout=_PREFLIGHT_WAIT
+            )
+            if async_resolve_device(self.hass, self._name) is not None:
+                return None
+        if async_panel_advertising(self.hass, self._name):
+            return None
+        LOGGER.info(
+            "Truma %s: pairing not attempted — no scanner has heard the panel",
+            self._name,
+        )
+        return "panel_not_heard"
 
     def _connectable_adapter_path(self) -> str | None:
         """BlueZ adapter object path of the connectable route to the panel.

@@ -5,9 +5,9 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Local push integration for the **Truma iNet X** control panel over Bluetooth LE.
-Heating, water heating, electric level, diesel burner, fan, timers, tanks, gas
-bottles, air conditioning and faults — whatever the vehicle's bus reports. No
-cloud, no Truma account, no LIN wiring.
+Heating, water heating, the energy source (gas, diesel or electric element),
+fan, timers, tanks, gas bottles, air conditioning and faults — whatever the
+vehicle's bus reports. No cloud, no Truma account, no LIN wiring.
 
 Developed against an iNet X driving a **Alde 3020 Compact**. Other alde appliances
 speak the same protocol but are untested; reports welcome.
@@ -24,8 +24,19 @@ original Truma Diesel Combi and inet x entities are present but may not show unt
 > Tidiest route is to **delete the config entry and set it up again from
 > scratch** — not necessary, but it trades the cleanup for one re-pairing.
 > Details and the rest of the fallout: [upgrading](docs/upgrading.md).
+>
+> ### Updating from 0.9.x: the gas sensor becomes a switch
+>
+> On a heater that burns gas, the read-only `binary_sensor.<heater>_gas` is now
+> `switch.<heater>_gas`; the old entity lingers as `unavailable` until you
+> delete it, and whatever still reads it keeps answering with its last state.
+> No other entity changes between 0.9.1 and 0.10. The 0.10 line also needs
+> **Home Assistant 2026.11**. Details: [upgrading](docs/upgrading.md).
 
 ## What you need
+
+**Home Assistant 2026.11 or newer.** The 0.9.x line runs from 2024.12 and stays
+available for older installs.
 
 Either a **local Bluetooth adapter** on a host whose kernel resolves the
 panel's rotating address (Linux below 6.19), or an **ESPHome Bluetooth proxy**
@@ -46,16 +57,21 @@ install **Truma iNet X (BLE)**, restart Home Assistant. Without HACS, copy
 ## Pair
 
 The panel uses **Just Works** pairing and bonds only while its add-device
-screen is up:
+screen is up — so the order matters more than the arming:
 
-1. Put the panel **freshly** into add-device mode (Truma iNet X app, or at the
-   panel).
-2. Settings → Devices & Services: the panel should be discovered. Otherwise
-   **+ Add Integration** → *Truma iNet X (BLE)*.
-3. Press **Submit once**. Repeated submits make the panel need re-arming.
+1. Leave the panel on its **normal screen** first: an armed panel advertises no
+   name, and discovery is keyed on the name.
+2. Settings → Devices & Services: get to the **"Pair with the Truma panel"**
+   screen — the discovered card, or **+ Add Integration** → *Truma iNet X (BLE)*.
+3. **Then** put the panel into add-device mode (Truma iNet X app, or at the panel).
+4. Press **Submit once**. Repeated submits make the panel need re-arming.
 
-Usually done in seconds. If not — the panel stores only ~4 bonds and rejects
-new ones when full: [pairing](docs/pairing.md).
+A virgin pairing is usually done in seconds; a re-pair over a panel that still
+knows this Home Assistant can take over a minute. If the panel is already
+configured, open the entry's **⋮** menu and choose **Reconfigure** instead of
+adding it again. (The **Configure** button on that entry opens the poll-interval
+options — it is *not* the re-pair.) If the
+panel stores only ~4 bonds and rejects new ones when full: [pairing](docs/pairing.md).
 
 ## What you get
 
@@ -90,9 +106,15 @@ address with everything it published and what the panel says each parameter
 Reconnects can still wedge for minutes and clear by themselves; that and the
 rest are in [known limitations](docs/limitations.md).
 
+## FAQ
+
+**Q: Can I bind the Truma panel to a specific Bluetooth adapter (hci0, hci1, or a specific ESPHome proxy)?**
+A: Not supported by Home Assistant itself. The Bluetooth integration manages all adapters and chooses the path automatically; there is no user-facing pinning option today. See [Bluetooth adapter pinning — upstream links](docs/bluetooth-adapter-pinning.md) for the upstream issues tracking this capability — add a +1 there if it matters to you.
+
 ## Docs
 
-- [Upgrading from 0.8.x](docs/upgrading.md) — the entity rename, and what to do
+- [Upgrading](docs/upgrading.md) — 0.8.x: every entity id changes; 0.10: the
+  gas switch, confirmed writes, and the Home Assistant 2026.11 floor
 - [Reaching the panel](docs/connectivity.md) — RPA, kernels, proxies, addresses
 - [Pairing](docs/pairing.md) — the finicky bits, and where a bond lives
 - [Entities](docs/entities.md) — every entity, and what the panel withholds

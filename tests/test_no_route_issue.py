@@ -26,7 +26,10 @@ Run: ``python3 tests/test_no_route_issue.py``
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
+import time
+import time as _clock
 import types
 from pathlib import Path
 from typing import TypedDict
@@ -47,19 +50,24 @@ def _mod(name: str, **attrs):
 
 
 class _Info:
-    """Stand-in for a BluetoothServiceInfoBleak advert."""
+    """Stand-in for a BluetoothServiceInfoBleak advert.
+
+    ``time`` defaults to *now*: in this harness an advert in the store means
+    "the panel is on air", which is only true while it is fresh. A test that
+    wants the stale-cache case passes an old timestamp explicitly.
+    """
 
     def __init__(
         self,
         name: str = "",
         uuids: tuple[str, ...] = (),
         address: str = "62:4A:BD:AD:73:5D",
-        time: float = 0.0,
+        time: float | None = None,
     ) -> None:
         self.name = name
         self.service_uuids = list(uuids)
         self.address = address
-        self.time = time
+        self.time = _clock.monotonic() if time is None else time
         self.rssi = -70
         self.connectable = False
 
@@ -102,7 +110,72 @@ class _ScannerDevice:
         self.ble_device = f"{'proxy' if remote else 'local'}:{address}"
 
 
+class _Mode:
+    """Stand-in for habluetooth's BluetoothScanningMode enum."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _StalledProxy(_RemoteScanner):
+    """A proxy scanner whose own silence clock is what gives it away.
+
+    The measured fault (2026-10-26): the ESP32 proxy kept answering its API and
+    carrying other integrations' links while Home Assistant received nothing
+    from it. ``time_since_last_detection`` is the only signal that names it,
+    because the device cache still holds yesterday's entries.
+    """
+
+    def __init__(self, name: str = "esp32-bluetooth-proxy-622700", quiet: float = 900.0) -> None:
+        self.name = name
+        self.source = name
+        self.connectable = True
+        self.requested_mode = _Mode("auto")
+        self.current_mode = _Mode("passive")
+        self._quiet = quiet
+
+    def time_since_last_detection(self) -> float:
+        return self._quiet
+
+
+class _LocalScannerWithClock(_LocalScanner):
+    """A host adapter, equally silent -- but not a proxy, so not this card."""
+
+    def __init__(self, name: str = "hci0", quiet: float = 900.0) -> None:
+        self.name = name
+        self.source = name
+        self._quiet = quiet
+
+    def time_since_last_detection(self) -> float:
+        return self._quiet
+
+
+class _Scanner:
+    """A HaScanner, reduced to the two mode attributes that decide the advice."""
+
+    def __init__(self, name: str, requested: str, current: str = "passive") -> None:
+        self.name = name
+        self.source = name
+        self.requested_mode = _Mode(requested) if requested else None
+        self.current_mode = _Mode(current) if current else None
+        self.connectable = True
+
+
+# The scanners this fake host has. Empty unless a test says otherwise, which
+# keeps the pre-existing checks (no scan-mode data) unchanged.
+MODES: list[_Scanner] = []
 ADVERTS: list[_Info] = []
+# The callback the integration registers to watch every advertisement.
+WATCHERS: list = []
+
+
+def _register_callback(_hass, callback, _matcher, _mode):
+    WATCHERS.append(callback)
+
+    def _unsub() -> None:
+        WATCHERS.remove(callback)
+
+    return _unsub
 SCANNERS: dict[str, list[_ScannerDevice]] = {}
 IR = _IssueRegistry()
 
@@ -115,13 +188,10 @@ def _load():
     _mod("homeassistant.exceptions", HomeAssistantError=RuntimeError)
     _mod("homeassistant.helpers", __path__=[], issue_registry=IR)
     _mod("homeassistant.helpers.storage", Store=object)
-    # DeviceInfo is a TypedDict; at runtime this is the same thing. Declared
-    # rather than aliased to plain ``dict`` because the coordinator asks it
-    # which keys this Home Assistant takes, and ``dict`` has no annotations.
+    # DeviceInfo is a TypedDict; at runtime this is the same thing.
     class DeviceInfo(TypedDict, total=False):
         identifiers: set
         name: str
-        via_device: tuple
         via_device_id: str
 
     _mod("homeassistant.helpers.device_registry", DeviceInfo=DeviceInfo)
@@ -149,6 +219,10 @@ def _load():
         async_scanner_devices_by_address=lambda _hass, address, connectable=True: list(
             SCANNERS.get(address, ())
         ),
+        async_current_scanners=lambda _hass: list(MODES),
+        async_register_callback=_register_callback,
+        BluetoothCallbackMatcher=lambda **kw: dict(kw),
+        BluetoothScanningMode=type("M", (), {"PASSIVE": "passive", "ACTIVE": "active"}),
     )
     # Without this, is_remote_scanner() hits ImportError and calls every scanner
     # local, which would silently pass the proxy-preference checks below.
@@ -201,9 +275,15 @@ class _Coord:
 
     def __init__(self) -> None:
         self._no_route_misses = 0
+        self._last_any_advert: float | None = None
+        self._host_deaf_misses = 0
+        self._proxy_quiet_misses = 0
 
     _async_note_no_route = COORD.TrumaCoordinator._async_note_no_route
     _async_clear_no_route = COORD.TrumaCoordinator._async_clear_no_route
+    _async_note_host_deaf = COORD.TrumaCoordinator._async_note_host_deaf
+    _async_any_advert = COORD.TrumaCoordinator._async_any_advert
+    advert_quiet_for = COORD.TrumaCoordinator.advert_quiet_for
 
 
 def _set_adverts(*infos: _Info) -> None:
@@ -214,13 +294,13 @@ def test_panel_detection() -> None:
     _set_adverts()
     assert BT.async_panel_advertising(None, PANEL) is False
 
-    _set_adverts(_Info(name=PANEL))
+    _set_adverts(_Info(name=PANEL, time=time.monotonic()))
     assert BT.async_panel_advertising(None, PANEL) is True
 
     # Pairing/add-device adverts carry no local name -- the service UUID alone
     # must still identify the panel, or we would tell a pairing user their
     # panel is switched off.
-    _set_adverts(_Info(uuids=(SERVICE_UUID,)))
+    _set_adverts(_Info(uuids=(SERVICE_UUID,), time=time.monotonic()))
     assert BT.async_panel_advertising(None, PANEL) is True
 
     # Somebody else's device must not look like our panel.
@@ -234,7 +314,7 @@ def test_debounced_warning() -> None:
     key = f"{CONST.DOMAIN}.{CONST.ISSUE_NO_ROUTE}"
 
     IR.__init__()
-    _set_adverts(_Info(name=PANEL))
+    _set_adverts(_Info(name=PANEL, time=time.monotonic()))  # heard *now*, not cached
     c = _Coord()
 
     for _ in range(threshold - 1):
@@ -270,7 +350,7 @@ def test_silent_when_panel_unheard() -> None:
 
 def test_success_clears() -> None:
     IR.__init__()
-    _set_adverts(_Info(name=PANEL))
+    _set_adverts(_Info(name=PANEL, time=time.monotonic()))
     c = _Coord()
     for _ in range(CONST.NO_ROUTE_MISSES_BEFORE_WARNING):
         c._async_note_no_route()
@@ -707,6 +787,257 @@ def test_poll_interval_is_read_from_options() -> None:
     assert _poll_interval_of({"poll_interval_seconds": "90"}) == 90
 
 
+def test_card_names_the_reload_first() -> None:
+    """The measured cure must come before kernel archaeology.
+
+    Measured on the van 2026-10-25: the panel was fresh on air (rssi -53, seconds
+    old) and Home Assistant's own advert store held it under the *identity*
+    address with ``connectable: true``, while
+    ``bluetooth.async_scanner_devices_by_address(<identity>, connectable=True)``
+    returned nothing -- the two views had stopped agreeing. Reloading the
+    Bluetooth integration made the session come up immediately, with nothing
+    changed on the host or the panel.
+
+    So a card that opens with kernel versions and LL Privacy sends the user to
+    buy a proxy over a one-click fix. The *order* is the assertion here, not
+    just the presence of the words.
+    """
+    import json
+
+    desc = json.loads((SRC / "strings.json").read_text())["issues"]["no_route"][
+        "description"
+    ]
+    low = desc.lower()
+    assert "reload" in low, "the card never mentions the one-click cure"
+    assert "bluetooth" in low
+    assert low.index("reload") < low.index("kernel"), (
+        "host-capability detail is offered before the one-click cure"
+    )
+    # Charter C7: no user-facing text may send anyone to a privileged command.
+    for forbidden in ("bluetoothd", "hciconfig", "systemctl restart"):
+        assert forbidden not in low, f"{forbidden} must not appear in a repair card"
+
+    shipped = json.loads((SRC / "translations" / "en.json").read_text())["issues"][
+        "no_route"
+    ]["description"]
+    assert shipped == desc, "translations/en.json drifted from strings.json"
+
+
+def test_a_passively_configured_host_names_the_scan_mode() -> None:
+    """Heard but nameless on a passive-only host is not a resolver fault.
+
+    Measured chain (KB, ble-passive-scan-bug-upstream-brief): the controller
+    refused `LE Set Scan Parameters` (0x2013, EPROTO), the stack silently fell
+    back to passive, and no scan response -- hence no name -- ever arrived.
+    Telling that user to reload Bluetooth is advice that cannot work, because
+    the request is never made.
+    """
+    IR.__init__()
+    MODES[:] = [_Scanner("hci0", "passive")]
+    _set_adverts(_Info(uuids=(SERVICE_UUID,)))  # heard, no name
+    coord = _Coord()
+    for _ in range(CONST.NO_ROUTE_MISSES_BEFORE_WARNING):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_SCANNER_PASSIVE}" in IR.active, IR.active
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_NO_ROUTE}" not in IR.active, IR.active
+    assert "hci0" in str(IR.active[f"{CONST.DOMAIN}.{CONST.ISSUE_SCANNER_PASSIVE}"])
+
+
+def test_an_active_capable_host_still_gets_the_no_route_card() -> None:
+    """AUTO hosts are passive most of the time and must not raise the scanner card."""
+    IR.__init__()
+    MODES[:] = [_Scanner("hci0", "active", current="passive")]
+    _set_adverts(_Info(uuids=(SERVICE_UUID,)))
+    coord = _Coord()
+    for _ in range(CONST.NO_ROUTE_MISSES_BEFORE_WARNING):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_NO_ROUTE}" in IR.active, IR.active
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_SCANNER_PASSIVE}" not in IR.active, IR.active
+
+
+def test_a_named_panel_never_gets_the_scanner_card() -> None:
+    """If the name is arriving, the scanning mode is not the problem."""
+    IR.__init__()
+    MODES[:] = [_Scanner("hci0", "passive")]
+    _set_adverts(_Info(name=PANEL, time=time.monotonic()))
+    coord = _Coord()
+    for _ in range(CONST.NO_ROUTE_MISSES_BEFORE_WARNING):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_SCANNER_PASSIVE}" not in IR.active, IR.active
+
+
+def test_the_scanner_card_ships_in_both_languages() -> None:
+    """A card with no text behind it is worse than no card at all."""
+    for lang in ("en", "de"):
+        issues = json.loads((SRC / "translations" / f"{lang}.json").read_text())["issues"]
+        entry = issues[CONST.ISSUE_SCANNER_PASSIVE]
+        assert entry["title"] and entry["description"], lang
+        assert "{scanners}" in entry["description"], f"{lang} lost the placeholder"
+
+
+def test_a_deaf_host_is_named_once_nothing_is_heard() -> None:
+    """Panel unheard AND nothing else heard: the radio, not the panel."""
+    IR.__init__()
+    MODES[:] = []
+    _set_adverts()  # panel not heard; nothing else either
+    coord = _Coord()
+    coord._last_any_advert = time.monotonic() - (CONST.HOST_DEAF_QUIET_SECONDS + 60)
+    for _ in range(CONST.HOST_DEAF_MISSES_BEFORE_ISSUE):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_HOST_DEAF}" in IR.active, IR.active
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_NO_ROUTE}" not in IR.active, IR.active
+
+
+def test_a_panel_that_is_merely_off_is_not_a_deaf_host() -> None:
+    """Other devices still arriving means the radio works and the panel is off."""
+    IR.__init__()
+    _set_adverts()
+    coord = _Coord()
+    coord._last_any_advert = time.monotonic() - 2.0
+    for _ in range(CONST.HOST_DEAF_MISSES_BEFORE_ISSUE * 3):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_HOST_DEAF}" not in IR.active, IR.active
+    assert coord._host_deaf_misses == 0, "a live radio must reset the deaf streak"
+
+
+def test_without_a_baseline_the_host_stays_quiet() -> None:
+    """Never having heard anything is unknowable, not deafness."""
+    IR.__init__()
+    _set_adverts()
+    coord = _Coord()
+    for _ in range(CONST.HOST_DEAF_MISSES_BEFORE_ISSUE * 3):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_HOST_DEAF}" not in IR.active, IR.active
+    assert coord.advert_quiet_for is None
+
+
+def test_the_watcher_stamps_the_clock_and_the_card_clears() -> None:
+    """The registered callback is what makes 'anything heard' knowable."""
+    IR.__init__()
+    _set_adverts()
+    coord = _Coord()
+    WATCHERS.clear()
+    unsub = BT.async_watch_adverts(object(), coord._async_any_advert)
+    assert WATCHERS, "no advertisement watcher was registered"
+    assert coord.advert_quiet_for is None
+    WATCHERS[0](None, None)          # an advert arrives
+    assert coord.advert_quiet_for is not None and coord.advert_quiet_for < 1.0
+    # ...and a healthy resolve drops the card and the streak.
+    IR.active[f"{CONST.DOMAIN}.{CONST.ISSUE_HOST_DEAF}"] = {}
+    coord._host_deaf_misses = CONST.HOST_DEAF_MISSES_BEFORE_ISSUE
+    coord._async_clear_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_HOST_DEAF}" not in IR.active
+    assert coord._host_deaf_misses == 0
+    unsub()
+    assert not WATCHERS
+
+
+def test_a_stalled_proxy_gets_its_own_card() -> None:
+    """A proxy that delivers nothing is not a host that hears nothing.
+
+    Measured on the van 2026-10-26, twice in one afternoon: the ESP32 proxy kept
+    answering its own API and kept carrying the Renogy links, while Home
+    Assistant received no advertisements from it at all -- "Bluetooth scanner
+    has gone quiet for 1331.8s". Reloading the *Bluetooth* integration did not
+    bring it back; reloading the proxy's **ESPHome** entry did, in seconds. Two
+    faults, two cures, so two cards.
+    """
+    IR.__init__()
+    MODES[:] = [_StalledProxy()]
+    _set_adverts()  # the panel is not heard either
+    coord = _Coord()
+    # Other devices are still arriving: this is NOT a deaf host.
+    coord._last_any_advert = time.monotonic() - 2.0
+    for _ in range(CONST.PROXY_QUIET_MISSES_BEFORE_ISSUE):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}" in IR.active, IR.active
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_HOST_DEAF}" not in IR.active, IR.active
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_NO_ROUTE}" not in IR.active, IR.active
+    card = IR.active[f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}"]
+    assert "esp32-bluetooth-proxy-622700" in card["translation_placeholders"]["proxies"]
+
+
+def test_a_proxy_that_is_still_delivering_is_not_blamed() -> None:
+    """A working proxy stays quiet: the clock, not the mere existence, decides."""
+    IR.__init__()
+    MODES[:] = [_StalledProxy(quiet=5.0)]
+    _set_adverts()
+    coord = _Coord()
+    coord._last_any_advert = time.monotonic() - 2.0
+    for _ in range(CONST.PROXY_QUIET_MISSES_BEFORE_ISSUE * 3):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}" not in IR.active, IR.active
+    assert coord._proxy_quiet_misses == 0
+
+
+def test_one_silent_sample_does_not_raise_the_proxy_card() -> None:
+    """It has to agree over more than one connect round."""
+    IR.__init__()
+    MODES[:] = [_StalledProxy()]
+    _set_adverts()
+    coord = _Coord()
+    coord._last_any_advert = time.monotonic() - 2.0
+    coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}" not in IR.active, IR.active
+
+
+def test_a_silent_host_adapter_is_not_a_stalled_proxy() -> None:
+    """``BaseHaRemoteScanner`` is the discriminator, not a name or a clock."""
+    IR.__init__()
+    MODES[:] = [_LocalScannerWithClock()]
+    _set_adverts()
+    coord = _Coord()
+    coord._last_any_advert = time.monotonic() - 2.0
+    for _ in range(CONST.PROXY_QUIET_MISSES_BEFORE_ISSUE * 3):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}" not in IR.active, IR.active
+
+
+def test_the_proxy_card_clears_when_the_panel_answers() -> None:
+    """A successful resolve drops every card this path raised."""
+    IR.__init__()
+    MODES[:] = [_StalledProxy()]
+    _set_adverts()
+    coord = _Coord()
+    coord._last_any_advert = time.monotonic() - 2.0
+    for _ in range(CONST.PROXY_QUIET_MISSES_BEFORE_ISSUE):
+        coord._async_note_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}" in IR.active, IR.active
+    coord._async_clear_no_route()
+    assert f"{CONST.DOMAIN}.{CONST.ISSUE_PROXY_QUIET}" not in IR.active, IR.active
+    assert coord._proxy_quiet_misses == 0
+
+
+def test_the_proxy_card_ships_in_both_languages() -> None:
+    """Repair cards are product text: every locale needs the block."""
+    for locale in ("en", "de"):
+        path = SRC / "translations" / f"{locale}.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        block = data["issues"]["proxy_quiet"]
+        assert block["title"], f"{locale}: empty title"
+        assert "{proxies}" in block["description"], f"{locale}: no placeholder"
+
+
+def test_the_proxy_card_names_the_cause_before_the_cure() -> None:
+    """The other tool comes first, because closing it alone does not help.
+
+    Measured 2026-10-26: a second API client subscribed to the proxy's raw
+    advertisement stream starved Home Assistant's own (its scanner went from
+    0.1 s quiet to 182 s and climbing), and the stream did **not** come back
+    when that client detached -- 302 s of silence until the ESPHome entry was
+    reloaded. So the advice has to be "close it, then reload": a card that says
+    only "reload" would be undone the moment the other tool reconnects.
+    """
+    data = json.loads((SRC / "translations" / "en.json").read_text(encoding="utf-8"))
+    desc = data["issues"]["proxy_quiet"]["description"].lower()
+    assert "another tool" in desc, "the cause is not named"
+    assert desc.index("another tool") < desc.index("reload"), (
+        "the card must name the other tool before it says to reload"
+    )
+    for privileged in ("bluetoothd", "hciconfig", "systemctl restart"):
+        assert privileged not in desc, f"user-facing text names {privileged}"
+
+
 if __name__ == "__main__":
     test_panel_detection()
     test_debounced_warning()
@@ -735,4 +1066,20 @@ if __name__ == "__main__":
     test_waits_for_a_fresh_advert()
     test_poll_interval_defaults_to_staying_connected()
     test_poll_interval_is_read_from_options()
+    test_card_names_the_reload_first()
+    test_a_passively_configured_host_names_the_scan_mode()
+    test_an_active_capable_host_still_gets_the_no_route_card()
+    test_a_stalled_proxy_gets_its_own_card()
+    test_a_proxy_that_is_still_delivering_is_not_blamed()
+    test_one_silent_sample_does_not_raise_the_proxy_card()
+    test_a_silent_host_adapter_is_not_a_stalled_proxy()
+    test_the_proxy_card_clears_when_the_panel_answers()
+    test_the_proxy_card_ships_in_both_languages()
+    test_the_proxy_card_names_the_cause_before_the_cure()
+    test_a_named_panel_never_gets_the_scanner_card()
+    test_the_scanner_card_ships_in_both_languages()
+    test_a_deaf_host_is_named_once_nothing_is_heard()
+    test_a_panel_that_is_merely_off_is_not_a_deaf_host()
+    test_without_a_baseline_the_host_stays_quiet()
+    test_the_watcher_stamps_the_clock_and_the_card_clears()
     print("no-route repair issue: all checks OK")

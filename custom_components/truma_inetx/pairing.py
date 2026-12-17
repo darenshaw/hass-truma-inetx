@@ -37,12 +37,22 @@ failed on every address the panel is advertising falls back to the BlueZ path,
 which needs no link of its own in order to bond. Only the fallback is new: a
 connect that *succeeds* still decides the transport, because a link in hand is
 the only thing that ever predicted it.
+
+A *re-pair* of an entry that already exists takes the opposite order, on purpose
+(``own_the_link``): the panel is known to answer links, so the link Home
+Assistant dials is kept, the Just Works exchange runs over it, and that same
+link goes on to carry the session. Bonding through BlueZ while a session holds a
+link meant two diallers for one panel, and on 2026-10-25 that ended with the
+panel refusing our key outright -- 47 x HCI 0x0E in six minutes -- after sixty
+seconds of re-asking. If a re-pair cannot dial at all, that is #26's shape again
+and the BlueZ path is still taken, once, with the budget that is left.
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import asynccontextmanager
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from dbus_fast import BusType, Variant
@@ -81,6 +91,38 @@ _PAIR_PENDING_LIMIT = 20.0
 # How long the link Pair() opened is given to go away. Best effort: a
 # disconnect that hangs must not hold up a bond that already succeeded.
 _DISCONNECT_TIMEOUT = 5.0
+# How long the consent-gated fallback may spend bonding through BlueZ when a
+# re-pair could not dial at all. Deliberately short: the fallback is the
+# ambiguous path, and a panel that is refusing us is made worse by asking it
+# again (measured on the van 2026-10-25).
+_FALLBACK_BOND = 20.0
+# What one more ask on the same link can cost. The proxy client waits 30 s for
+# a pairing response (measured on the van 2026-10-28), so a retry that cannot
+# fit in what is left is not started: the caller needs its remaining budget to
+# rotate, and the rotation is the only cure for a refused bond. Costs at most
+# one attempt -- never a bond.
+_RETRY_NEEDS = 31.0
+# How long an address that failed to bond is left alone before it is dialled
+# again inside one attempt. A rejection is not transient, and re-asking a
+# refusing panel is what has cost this panel its key before (measured on the
+# van 2026-10-25: 47 x HCI 0x0E in six minutes). At the 60 s budget this still
+# allows three asks, which is what the address that heals after a panel power
+# cycle needs.
+_FAILED_DIAL_SPACING = 20.0
+# What a rejected bond looks like on the wire, in the words this stack uses.
+# Not a general classifier: the one distinction the retry loop needs is "the
+# panel said no to this address" (final -- rotate) versus "the exchange did not
+# finish" (worth another ask on the same link).
+_REFUSAL_MARKERS = (
+    "error: 97",
+    "error: 0x61",  # the same SMP failure, spelled in hex
+    "error: 0x0e",  # HCI "rejected for security reasons", panel side
+    "authenticationfailed",
+    "authentication failed",
+    "authentication rejected",
+    "insufficient authentication",
+    "not permitted",
+)
 
 
 # --- bonding -----------------------------------------------------------------
@@ -93,6 +135,8 @@ async def ensure_bonded(
     *,
     adapter_path: str | None = None,
     timeout: float = 60.0,
+    may_forget_bond: bool = False,
+    own_the_link: bool = False,
 ) -> tuple[bool, BleakClientWithServiceCache | None]:
     """Ensure the Truma panel is BLE-bonded, over whatever transport HA gives us.
 
@@ -123,6 +167,17 @@ async def ensure_bonded(
     avoids the disconnect/reconnect that wedges the just-bonded RPA); the caller
     owns it and must disconnect it if it does not hand it off. Over local BlueZ
     (and on failure) ``client`` is ``None``. Safe to call when already bonded.
+
+    ``own_the_link`` is for the caller that knows a bond already exists -- a
+    Reconfigure of a configured entry. It inverts the ordering below: rather
+    than bonding through BlueZ *before* dialling, the link Home Assistant dials
+    is kept, the Just Works exchange runs over it, and that same link is handed
+    back for the session. The difference is not cosmetic. `Device1.Pair()` dials
+    the panel itself, so bonding through BlueZ while a session holds a link
+    means two diallers for one panel: ours is dropped, BlueZ keeps its own
+    afterwards (``Connected: no``, an ACL nothing in Home Assistant can close),
+    and the panel -- measured on the van 2026-10-25 -- stops honouring our key
+    after 60 s of repeated requests. One dialler, one link, both ours.
     """
     deadline = time.monotonic() + timeout
     # Bond before dialling where dialling cannot work. A panel with no bond
@@ -134,8 +189,10 @@ async def ensure_bonded(
     # did before connect-first, and what c91f711 was never arguing against --
     # its case is the host that has *both*, where a local bond can land on a
     # path nothing uses. That host still dials first.
-    if not async_has_proxy_route(hass, name) and _live_device_path(
-        hass, name, adapter_path
+    if (
+        not own_the_link
+        and not async_has_proxy_route(hass, name)
+        and _live_device_path(hass, name, adapter_path)
     ):
         LOGGER.debug(
             "Truma %s: no proxy route, so bonding through BlueZ before dialling",
@@ -157,6 +214,7 @@ async def ensure_bonded(
             # in add-device mode having seen nothing while every later
             # connect timed out.
             trust_existing_bond=False,
+            may_forget_bond=may_forget_bond,
         ):
             return True, None
         # Not bonded. Fall through rather than give up: the panel may yet
@@ -183,6 +241,21 @@ async def ensure_bonded(
     # Never more than half the budget: the reserve is there so a slow rotation
     # cannot leave the bond nothing, not so a short timeout skips dialling.
     reserve = min(_BLUEZ_RESERVE, timeout / 2)
+    # Whether any address gave us a link at all. A re-pair that cannot dial is a
+    # different failure from one that dials and is refused: the first is #26's
+    # shape (a panel with no bond drops every link), where bonding through BlueZ
+    # is the only way in and must still be tried; the second is a panel that is
+    # reachable and refusing, where a second dialler is exactly what to avoid.
+    dialled = False
+    # Consent, and spent at most once. Dropping the host's record is
+    # destructive and irreversible, so it may only ever happen because the user
+    # ticked the box -- and then only against a refusal the panel has already
+    # given, never speculatively.
+    forgot_bond = False
+    # Addresses that were dialled and did not bond, and when each may be asked
+    # again. See _FAILED_DIAL_SPACING: a refusal must not turn into a tight
+    # re-dial loop, now that a refusal no longer blocks the loop for 60 s.
+    failed_dial: dict[str, float] = {}
     while time.monotonic() < deadline:
         device = async_resolve_device(hass, name, avoid=avoid)
         if device is None:
@@ -194,13 +267,21 @@ async def ensure_bonded(
             avoid.clear()
             await asyncio.sleep(1.5)
             continue
+        address = device.address.upper()
         wrapped = device.address.upper() in connect_failed
         # Only once dialling has actually failed at something. A link that
         # establishes and then refuses the bond is the rotation's case (the
         # error-97 path), and handing that to a local bond is the c91f711
         # mistake; the reserve is for a panel that answers nothing.
         starved = bool(connect_failed) and time.monotonic() >= deadline - reserve
-        if (wrapped or starved) and _live_device_path(hass, name, adapter_path):
+        if (
+            (wrapped or starved)
+            # Not for a re-pair: there the second dialler is the thing being
+            # avoided, and the decision is taken once, at the end, under the
+            # user's consent (see the timeout branch below).
+            and not own_the_link
+            and _live_device_path(hass, name, adapter_path)
+        ):
             # Either the resolver has handed back an address we already
             # failed to connect on -- every candidate has had its turn and the
             # rotation has wrapped with nothing to show -- or the connect phase
@@ -222,8 +303,26 @@ async def ensure_bonded(
                 timeout=max(deadline - time.monotonic(), 0.0),
                 hass=hass,
                 trust_existing_bond=False,
+                may_forget_bond=may_forget_bond,
             )
             return bonded, None
+
+        # A failed address is spaced, not stacked. A fresh address is never
+        # affected, so the rotation stays immediate -- which is the whole point
+        # of it, and the reason this gate sits here, after the handover above
+        # has had its chance and before this address is dialled again.
+        wait = failed_dial.get(address, 0.0) - time.monotonic()
+        if wait > 0:
+            if time.monotonic() + wait >= deadline:
+                LOGGER.debug(
+                    "Truma %s: %s did not bond and there is no budget left to "
+                    "ask it again",
+                    name,
+                    address,
+                )
+                return False, None
+            await asyncio.sleep(wait)
+            continue
         try:
             client = await establish_connection(
                 BleakClientWithServiceCache, device, device.address, max_attempts=1
@@ -235,12 +334,65 @@ async def ensure_bonded(
             connect_failed.add(device.address.upper())
             await asyncio.sleep(2.0)
             continue
+        dialled = True
 
         if not client_is_proxy(client):
-            # HA put us on the host's own adapter. Bonding there is BlueZ's job
-            # and cannot be done through bleak: it needs an agent registered to
-            # answer the Just Works confirmation, and Device1.Pair() on the
-            # BlueZ object. Drop the link and hand the rest over.
+            if own_the_link:
+                # A re-pair: this link is already up, so the exchange runs over
+                # it and the same link goes on to carry the session. Nothing
+                # else touches the panel, which is the point -- Device1.Pair()
+                # would dial it a second time, keep that link afterwards, and
+                # leave the panel refusing us (measured on the van 2026-10-25).
+                bonded, refused = await _bond_over_local_link(
+                    name, client, deadline=deadline
+                )
+                if bonded:
+                    return True, client
+                # Refused. Let the link go and report failure: falling through
+                # to the Pair() loop is what turned one refusal into 47 x 0x0E.
+                LOGGER.debug(
+                    "Truma %s: the panel refused a bond over the link we "
+                    "dialled; not escalating to Device1.Pair()",
+                    name,
+                )
+                # ...but a record that *looks* complete while the panel no
+                # longer knows it cannot be repaired by trying again. Measured
+                # on the van 2026-10-27 (panel armed, its device list cleared,
+                # this host holding a full record): 20 connects put **zero** SMP
+                # frames on air, because BlueZ tried to encrypt with the stale
+                # LTK and the panel answered HCI 0x0E -- `bluetoothd`:
+                # `device_bonding_complete() status 0x0e`. With that record
+                # removed by hand, the same press bonded in **9** SMP frames.
+                # So when the user has ticked "Forget this host's existing bond
+                # and retry", spend
+                # that consent here, once: drop the host's half, redial, and let
+                # the exchange run against a record that no longer lies.
+                if (
+                    may_forget_bond
+                    and not forgot_bond
+                    and (path := _live_device_path(hass, name, adapter_path))
+                ):
+                    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+                    try:
+                        forgot_bond = await _forget(
+                            bus, path, name, adapter_path=adapter_path
+                        )
+                    finally:
+                        bus.disconnect()
+                    if forgot_bond:
+                        await _drop(client, name)
+                        # Not `avoid`: the address is fine, its record was not.
+                        avoid.discard(device.address.upper())
+                        await asyncio.sleep(1.0)
+                        continue
+                await _drop(client, name)
+                avoid.add(address)
+                if refused:
+                    failed_dial[address] = time.monotonic() + _FAILED_DIAL_SPACING
+                await asyncio.sleep(2.0)
+                continue
+            # First pairing, or a host that cannot dial: BlueZ holds the bond.
+            # HA put us on the host's own adapter.
             LOGGER.debug(
                 "Truma %s: Home Assistant connected over a local adapter; "
                 "bonding through BlueZ",
@@ -256,7 +408,8 @@ async def ensure_bonded(
             )
             return bonded, None
 
-        if await _bond_over_link(name, client):
+        bonded, refused = await _bond_over_link(name, client, deadline=deadline)
+        if bonded:
             # Hand the live, encrypted connection back to the caller -- do NOT
             # disconnect. Reusing it for the session avoids the reconnect that
             # wedges the just-bonded RPA.
@@ -264,9 +417,50 @@ async def ensure_bonded(
         # This address didn't bond -- drop the client, demote the address, and
         # let the resolver hand us the panel's other RPA if it has one.
         await _drop(client, name)
-        avoid.add(device.address.upper())
+        avoid.add(address)
+        if refused:
+            # The address itself is in question (the panel said no, or never
+            # answered): let it rest, so a refusal cannot turn into a re-dial
+            # loop now that it no longer spends the budget by itself.
+            failed_dial[address] = time.monotonic() + _FAILED_DIAL_SPACING
         await asyncio.sleep(2.0)
     LOGGER.warning("Truma %s: pairing timed out (%s)", name, last_exc)
+    # A re-pair that never got a link is ambiguous, and the two readings have
+    # opposite cures: a panel whose device list was just cleared drops every
+    # link because it holds no bond (bonding through BlueZ is then the way in),
+    # while a panel that has kept its list and dropped *our key* refuses every
+    # link with HCI 0x0E -- and there the second dialler is what makes it worse.
+    # Measured the hard way on the van 2026-10-25: this fallback ran unasked on
+    # the second case, spent 38 s in Pair(), and left the panel refusing our
+    # key with an ACL in BT_CONFIG behind it.
+    #
+    # Nothing on this host can tell the two apart, so the user does: forgetting
+    # a bond is the destructive act, and ticking that box is consent to the path
+    # that needs it. Bounded, because a consent given for one attempt must not
+    # turn into an unbounded storm.
+    if (
+        own_the_link
+        and not dialled
+        and may_forget_bond
+        and _live_device_path(hass, name, adapter_path)
+    ):
+        LOGGER.debug(
+            "Truma %s: no link could be dialled and the bond may be forgotten, "
+            "so bonding through BlueZ after all",
+            name,
+        )
+        return (
+            await _ensure_bonded_bluez(
+                name,
+                address,
+                adapter_path=adapter_path,
+                timeout=min(max(deadline - time.monotonic(), 0.0), _FALLBACK_BOND),
+                hass=hass,
+                trust_existing_bond=False,
+                may_forget_bond=may_forget_bond,
+            ),
+            None,
+        )
     return False, None
 
 
@@ -282,15 +476,52 @@ def _noop_notify(_sender: object, _data: bytearray) -> None:
     """Discard notifications during the pairing bond test."""
 
 
-async def _bond_over_link(name: str, client: BleakClientWithServiceCache) -> bool:
+async def _bond_over_link(
+    name: str,
+    client: BleakClientWithServiceCache,
+    *,
+    deadline: float | None = None,
+) -> tuple[bool, bool]:
     """Bond on a live proxy-carried link: ``pair()``, then prove it took.
 
     An ESPHome proxy encrypts lazily, so pair()/encrypt first, then confirm the
     bond by subscribing to a protected characteristic -- a CCCD write only
     succeeds on an encrypted link. Retries briefly to absorb the
     encryption-setup delay.
+
+    Returns ``(bonded, refused)``. ``refused`` means the *address* is in
+    question -- the panel rejected the bond, or was asked and never answered --
+    so the caller must let it rest rather than dial it straight back. A retry
+    is only for the encryption race; it is never an answer to a bond the panel
+    has already said no to.
+
+    ⚠️ **The retry is bounded by what the transport charges, not by a count.**
+    Measured on the van 2026-10-28 13:52 (0.9.1b1, owner: *"I had to press
+    submit twice"*): the first ``pair()`` on the proxy link answered ``Pairing
+    failed due to error: 97`` in 134 ms, and the two calls after it on the same
+    link each waited out the ESPHome proxy's own **30 s** pairing timeout -- so
+    three asks were the whole 60 s ``_PAIR_TIMEOUT``. ``ensure_bonded`` then had
+    no iteration left to rotate onto the address the panel had moved to (it
+    first advertised it 6 s into the attempt), reported failure, and bonded in
+    2.5 s on the next Submit. The rotation is this module's documented cure for
+    error 97, so this loop may not spend the budget it needs.
     """
-    for _ in range(3):
+    pair_raised = False
+    for attempt in range(3):
+        if (
+            attempt
+            and deadline is not None
+            and time.monotonic() + _RETRY_NEEDS > deadline
+        ):
+            LOGGER.debug(
+                "Truma %s: only %.0fs of budget left and a pairing call may "
+                "take two of them; not re-asking this address, leaving the "
+                "rest to the rotation",
+                name,
+                max(deadline - time.monotonic(), 0.0),
+            )
+            return False, True
+        refused = False
         try:
             await client.pair()
         except Exception as exc:  # noqa: BLE001 - not all paths need it
@@ -301,22 +532,105 @@ async def _bond_over_link(name: str, client: BleakClientWithServiceCache) -> boo
             # avoid-rotation in ensure_bonded is the cure: the panel's next RPA
             # is one the proxy holds no bond for, so pairing there is clean.
             # Measured twice on the van (2026-07-26): rejected, rotated,
-            # bonded, ~9s total.
+            # bonded, ~9s total. So a refusal ends this address now, while
+            # there is still budget to rotate with.
             LOGGER.debug("Truma %s pair(): %s", name, exc)
+            pair_raised = True
+            refused = _is_refusal(exc)
         try:
             # A protected CCCD write only lands on an encrypted (bonded) link --
             # success here means the bond took.
             await client.start_notify(CHAR_CMD, _noop_notify)
             await client.stop_notify(CHAR_CMD)
             LOGGER.info("Truma %s bonded", name)
-            return True
+            return True, False
         except Exception as exc:  # noqa: BLE001 - retry through encrypt race
             LOGGER.debug("Truma %s bond check: %s", name, exc)
+            if refused:
+                return False, True
             await asyncio.sleep(1.5)
-    return False
+    return False, pair_raised
+
+
+def _is_refusal(exc: BaseException) -> bool:
+    """Whether ``pair()`` failed because the panel refused the bond.
+
+    The distinction the loop needs and nothing more: a refusal is final for the
+    address (the cure is a different one), while a call that timed out or
+    answered "already in progress" says nothing about the address and is worth
+    another ask on the same link.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _REFUSAL_MARKERS)
 
 
 # --- local BlueZ pairing (D-Bus) — when HA connects over a host adapter -----
+
+
+@asynccontextmanager
+async def _agent_registered(bus: MessageBus):
+    """Offer the auto-accept agent to BlueZ for the duration of the block.
+
+    ``client.pair()`` is ``Device1.Pair()`` on the BlueZ backend, and that needs
+    an agent to answer the Just Works confirmation. It is registered here rather
+    than left in place for the life of the process: a default agent that answers
+    everything would also confirm pairing requests nothing in this integration
+    asked for.
+
+    Yields whether the agent is registered. A failure is not fatal on its own --
+    the caller finds out when the exchange has no one to confirm it.
+    """
+    agent = _JustWorksAgent()
+    registered = False
+    agent_manager = None
+    bus.export(_AGENT_PATH, agent)
+    try:
+        agent_manager = await _get_interface(
+            bus, "/org/bluez", "org.bluez.AgentManager1"
+        )
+        await agent_manager.call_register_agent(_AGENT_PATH, "NoInputNoOutput")
+        registered = True
+        await agent_manager.call_request_default_agent(_AGENT_PATH)
+    except Exception as exc:  # noqa: BLE001 - best effort, reported below
+        LOGGER.debug("Truma: could not register the pairing agent: %s", exc)
+    try:
+        yield registered
+    finally:
+        if registered and agent_manager is not None:
+            try:
+                await agent_manager.call_unregister_agent(_AGENT_PATH)
+            except Exception as exc:  # noqa: BLE001 - best effort cleanup
+                LOGGER.debug("Truma agent unregister failed: %s", exc)
+
+
+async def _bond_over_local_link(
+    name: str,
+    client: BleakClientWithServiceCache,
+    *,
+    deadline: float | None = None,
+) -> tuple[bool, bool]:
+    """Bond over the local link Home Assistant already dialled.
+
+    The same exchange ``_bond_over_link`` runs for a proxy, plus the agent the
+    local path needs. What matters is what it does **not** do: no second dial.
+    The ACL this runs on is the one ``establish_connection`` opened, so there is
+    no link of BlueZ's own to be left behind and nothing to release afterwards.
+    """
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        async with _agent_registered(bus) as registered:
+            if not registered:
+                LOGGER.debug(
+                    "Truma %s: no pairing agent, so a bond over this link "
+                    "cannot be confirmed",
+                    name,
+                )
+            return await _bond_over_link(name, client, deadline=deadline)
+    except Exception as exc:  # noqa: BLE001 - reported by the caller
+        LOGGER.debug("Truma %s: bonding over the dialled link: %s", name, exc)
+        return False, True
+    finally:
+        bus.disconnect()
 
 
 class _JustWorksAgent(ServiceInterface):
@@ -445,6 +759,46 @@ def _is_paired(objects: dict, path: str) -> bool:
     return bool(paired and paired.value)
 
 
+async def async_host_bond_state(
+    name: str, address: str, adapter_path: str | None = None
+) -> bool | None:
+    """Whether BlueZ holds a bond record for this panel: True / False / None.
+
+    **Only the absence is load-bearing.** ``Paired == False`` on the device
+    object reliably means this host holds no bond for the panel — measured on
+    the van 2026-10-26: with the record deleted and the panel keeping its own
+    half, one Reconfigure burned 11 connects and ~60 s to report
+    ``pairing_failed``, and the recovery that worked was *clear the panel's
+    device list, then arm it* (status file §4q). ``Paired == True`` proves
+    nothing — a signature-only record reports it — so a caller may use this to
+    warn about a missing bond and never to claim a working one.
+
+    ``None`` means the question could not be answered: no system bus, or the
+    panel is not in BlueZ's object list at all (a bond file can outlive the
+    object, e.g. before the panel is first heard after a reboot). Say nothing
+    rather than guess.
+    """
+    try:
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    except Exception:  # noqa: BLE001 - a hint is optional; never fail the flow
+        return None
+    try:
+        object_manager = await _get_interface(
+            bus, "/", "org.freedesktop.DBus.ObjectManager"
+        )
+        objects = await object_manager.call_get_managed_objects()
+        path = _find_device(
+            objects, name=name, address=address, adapter_path=adapter_path
+        )
+        if path is None:
+            return None
+        return _is_paired(objects, path)
+    except Exception:  # noqa: BLE001 - reported as "unknown", not as a failure
+        return None
+    finally:
+        bus.disconnect()
+
+
 def _live_device_path(
     hass: HomeAssistant | None, name: str, adapter_path: str | None
 ) -> str | None:
@@ -487,6 +841,7 @@ async def _ensure_bonded_bluez(
     timeout: float = 60.0,
     hass: HomeAssistant | None = None,
     trust_existing_bond: bool = True,
+    may_forget_bond: bool = False,
 ) -> bool:
     """Bond the Truma panel over local BlueZ (D-Bus). Return ``True`` if bonded.
 
@@ -497,6 +852,11 @@ async def _ensure_bonded_bluez(
 
     ``adapter_path`` (e.g. ``/org/bluez/hci0``) scopes the bond to the adapter
     HA connects through; when omitted, any adapter that sees the panel is used.
+
+    ``may_forget_bond`` is the user's consent to drop an existing bond on this
+    adapter when the panel refuses it. It defaults to ``False`` because the
+    evidence does not distinguish a stale key from an unarmed panel, and the
+    caller is the only party that asked -- see the removal branch below.
 
     ``trust_existing_bond`` is whether BlueZ reporting ``Paired`` may be taken
     as the answer. Normally it may: the caller got as far as a link before
@@ -531,6 +891,11 @@ async def _ensure_bonded_bluez(
     agent = _JustWorksAgent()
     registered = False
     adapter_iface = None
+    # The BlueZ object this attempt worked on, and whether the link over it has
+    # already been let go. Kept outside the ``try`` so the ``finally`` can clean
+    # up after a failure as well as a success -- see the release there.
+    path: str | None = None
+    link_released = False
     try:
         object_manager = await _get_interface(
             bus, "/", "org.freedesktop.DBus.ObjectManager"
@@ -543,12 +908,18 @@ async def _ensure_bonded_bluez(
         path = _find_device(
             objects, name=name, address=address, adapter_path=adapter_path
         )
+        # Whether a bond record was already there when we started. The loop's
+        # post-timeout re-check may only call a bond "made" if there was none
+        # before -- otherwise it would bless the very stale record this call may
+        # have been trying to get rid of.
+        had_bond_at_start = bool(path and _is_paired(objects, path))
         if trust_existing_bond and _already_bonded(
             objects, path=path, adapter_path=adapter_path
         ):
             LOGGER.debug("Truma %s already bonded on %s", name, adapter_path)
             assert path is not None  # _already_bonded is False without one
             await _release_link(bus, path, name)
+            link_released = True
             return True
         if path and not adapter_path:
             LOGGER.debug(
@@ -597,6 +968,7 @@ async def _ensure_bonded_bluez(
         # remaining timeout into a retry loop.
         suspect = not trust_existing_bond
         removal_tried = False
+        removal_skipped = False
         pair_pending_until = 0.0
         # The object the last Pair() was issued against. BlueZ pairs one device
         # at a time per adapter, so a call still running against the wrong one
@@ -651,6 +1023,7 @@ async def _ensure_bonded_bluez(
             if path and _is_paired(objects, path) and not suspect:
                 LOGGER.info("Truma %s bonded", name)
                 await _release_link(bus, path, name)
+                link_released = True
                 return True
             if path and time.monotonic() < pair_pending_until:
                 # BlueZ is still working on the call we already made. Watch the
@@ -681,23 +1054,91 @@ async def _ensure_bonded_bluez(
                     pending_since = 0.0
                 elif _is_in_progress(failure):
                     pair_pending_until = time.monotonic() + _PAIR_PENDING_WAIT
-                elif suspect and not removal_tried and _is_paired(objects, path):
-                    # Try-then-remove: the panel refused while BlueZ still
-                    # claims a bond, so the key on this host is one the panel
-                    # no longer has. Drop it and let the next pass pair clean.
-                    # Not conditioned on the error text -- BlueZ words this
-                    # several ways (AlreadyExists, AuthenticationFailed) and
-                    # every one of them means the same thing here.
+                elif suspect and may_forget_bond and not removal_tried and _is_paired(
+                    objects, path
+                ):
+                    # Try-then-remove, and only with the user's consent.
+                    #
+                    # The panel refused while BlueZ still claims a bond, which
+                    # has two readings this loop cannot tell apart: this host
+                    # holds a key the panel has forgotten (remove it, the next
+                    # pass pairs clean) or the panel is simply not in add-device
+                    # mode, where it refuses *every* link it is offered. Not
+                    # conditioned on the error text on purpose -- BlueZ words
+                    # both readings the same way (AlreadyExists,
+                    # AuthenticationFailed), so a "stale key" heuristic built on
+                    # the text would be a guess. The only evidence that
+                    # separates them belongs to the user, who knows whether the
+                    # panel is armed -- so ``may_forget_bond`` is their answer,
+                    # never this module's inference. Removing a working bond
+                    # after a mistimed Reconfigure is the one outcome here that
+                    # cannot be undone from Home Assistant.
                     removal_tried = True
                     if await _forget(bus, path, name, adapter_path=adapter_path):
                         suspect = False
+                elif suspect and _is_paired(objects, path) and not removal_skipped:
+                    # Same evidence as the branch above, without the consent:
+                    # say so once, in words a support log can carry, and leave
+                    # the bond alone.
+                    removal_skipped = True
+                    LOGGER.warning(
+                        "Truma %s: the panel refused, and BlueZ still holds a "
+                        "bond on %s. Leaving it in place: a panel that is not "
+                        "in add-device mode refuses exactly like one that has "
+                        "forgotten this host, so dropping the bond on this "
+                        "evidence can destroy a working one. Put the panel into "
+                        "add-device mode and retry; if the bond really is "
+                        "stale, retry with 'Forget this host's existing bond "
+                        "and retry' selected.",
+                        name,
+                        path,
+                    )
+
             else:
                 LOGGER.debug("Truma %s: no device object to pair yet", name)
             await asyncio.sleep(_POLL_INTERVAL)
 
         LOGGER.warning("Truma %s: pairing timed out after %ss", name, timeout)
+        # The deadline is not the truth. Measured on the van 2026-10-24: two
+        # Reconfigure attempts both returned pairing_failed at 60.0 s -- the
+        # bond landed afterwards, with a complete LTK+IRK record and a live
+        # session. Reporting that as a failure is the mirror of 0.7's false
+        # success, and it is actively harmful: the error text tells the user to
+        # try again, and a retry on a build without the consent gate deletes
+        # the bond that was just written. So look once more before saying no.
+        for wait in (0.0, 3.0):
+            if wait:
+                await asyncio.sleep(wait)
+            try:
+                objects = await object_manager.call_get_managed_objects()
+                path = _find_device(
+                    objects, name=name, address=address, adapter_path=adapter_path
+                )
+                if path and _is_paired(objects, path) and not had_bond_at_start:
+                    LOGGER.info(
+                        "Truma %s bonded -- the bond landed after the %ss "
+                        "deadline, so this is a success, not a timeout",
+                        name,
+                        timeout,
+                    )
+                    await _release_link(bus, path, name)
+                    link_released = True
+                    return True
+            except Exception as exc:  # noqa: BLE001 - never fail on the re-check
+                LOGGER.debug("Truma %s: post-timeout bond check: %s", name, exc)
         return False
     finally:
+        # A pairing that **failed** can leave the ACL Pair() opened half up, and
+        # nothing else owns it: BlueZ keeps it, Device1 still reports
+        # ``Connected: no``, and the kernel then refuses every dial to a peer it
+        # believes it is connected to. Measured on the van 2026-10-25 after a
+        # Reconfigure against an idle panel (an ACL in BT_CONFIG at handle 3840,
+        # every later connect timing out). The paths that report a bond already
+        # release it themselves; this is the one that does not, and it must run
+        # before discovery stops, because stopping it makes BlueZ drop the
+        # device object this needs.
+        if not link_released and path is not None:
+            await _release_link(bus, path, name)
         if adapter_iface is not None:
             try:
                 await adapter_iface.call_stop_discovery()

@@ -41,6 +41,7 @@ Run: ``python3 tests/test_device_params.py`` (needs ``cbor2``).
 from __future__ import annotations
 
 import asyncio
+import logging
 import json
 import sys
 import types
@@ -83,6 +84,9 @@ class _Coord:
 
     hass = types.SimpleNamespace(loop=types.SimpleNamespace(time=lambda: 0.0))
     unique_id = "Truma iNetX-FFB4D1"
+    # The lookup of a registered device is scoped to the entry that owns it,
+    # so the double needs one to name.
+    config_entry = types.SimpleNamespace(entry_id="entry-1")
     last_update_success = True
     # Which kind of address this host connects on; the download reports it, so
     # a coordinator that never ran a session has to answer "not known yet".
@@ -101,6 +105,7 @@ class _Coord:
         self._last_frame = 0.0
         self.updates = 0
         self._writes_pending = 0
+        self._writes_unconfirmed = 0
 
     @property
     def data(self):
@@ -115,25 +120,51 @@ class _Coord:
     # that changes anything, so a double without it is not the
     # coordinator this frame path runs on.
     device_is_named = COORD.TrumaCoordinator.device_is_named
+    # The download reports how many writes the panel is holding.
+    writes_unconfirmed = COORD.TrumaCoordinator.writes_unconfirmed
     async_sync_device_names = COORD.TrumaCoordinator.async_sync_device_names
     async_write = COORD.TrumaCoordinator.async_write
+    # Borrowed as well: whether a write landed is decided inside async_write,
+    # so a double without it is not the coordinator that path runs on.
+    _write_landed = COORD.TrumaCoordinator._write_landed
     _client_for_write = COORD.TrumaCoordinator._client_for_write
 
 
 class _Client:
-    """A transport that records the frames handed to it."""
+    """A transport that records the frames handed to it.
+
+    ``echo`` models a device that obeys: it publishes whatever it was just
+    told, through the real frame path, so a write reads as confirmed. Leave it
+    None for a device that acknowledges the transport and does nothing -- which
+    is the failure measured on the van on 2026-11-28.
+    """
 
     connected = True
     assigned_addr = APP_ADDR
 
-    def __init__(self) -> None:
+    def __init__(self, echo=None) -> None:
         self.sent: list[dict] = []
+        self.echo = echo
+        self.abandoned = False
+        self.abandon_reason = None
 
     async def send(self, frame: bytes, *, probe: bool = False) -> bool:
         parsed = PROTO.parse_v3_frame(frame)
         assert parsed is not None
         self.sent.append(parsed)
+        if self.echo is not None and parsed.get("cbor"):
+            payload = parsed["cbor"]
+            if "tn" in payload and "pn" in payload and "v" in payload:
+                _report(
+                    self.echo, parsed["dest"], payload["tn"], payload["pn"],
+                    payload["v"],
+                )
         return True
+
+    async def abandon_session(self, reason: str) -> None:
+        """The coordinator ends a session it can no longer trust."""
+        self.abandoned = True
+        self.abandon_reason = reason
 
 
 def _report(coord: _Coord, src: int, topic: str, param: str, value) -> None:
@@ -285,7 +316,6 @@ def test_two_of_a_kind_are_two_named_devices() -> None:
     assert coord.device_info(BOTTLE_LEFT)["via_device_id"] == "panel-device-id"
     # ...and the panel is that hub rather than a device below it.
     assert "via_device_id" not in coord.device_info(PANEL)
-    assert "via_device" not in coord.device_info(PANEL)
 
 
 def test_a_device_that_names_itself_nothing_is_named_by_its_address() -> None:
@@ -317,34 +347,27 @@ def test_the_panels_bluetooth_side_is_named_though_it_names_nothing() -> None:
     assert coord.device_info(BLE_MGMT)["via_device_id"] == "panel-device-id"
 
 
-def test_the_hub_is_named_the_way_this_home_assistant_names_hubs() -> None:
-    """``via_device`` is deprecated as of 2026.8 and stops working in 2027.8.
+def test_the_hub_link_appears_once_the_panel_has_an_id() -> None:
+    """Devices hang off the panel by the registry's id for it.
 
-    ``via_device_id`` replaced it, and names the panel by the device
-    registry's own id rather than by its identifiers -- which is why setup
-    registers the panel before any platform is forwarded, and hands the id
-    back here.
-
-    Both are kept, because this runs on whatever Home Assistant the vehicle
-    has: an older one does not merely ignore the new key, it rejects the
-    device info whole, and the vehicle ends up with no devices at all rather
-    than with a flat list.
+    ``via_device_id`` names the hub by the device registry's own id rather
+    than by its identifiers -- which is why setup registers the panel before
+    any platform is forwarded (see ``__init__.py``), and hands the id back
+    here. Before setup has that id there is nothing to hang off, and the
+    device stands alone rather than pointing somewhere wrong.
     """
     coord = _Coord()
     _report(coord, BLE_MGMT, "BleDeviceManagement", "NrFreeSlots", 2)
 
-    # Setup has not run yet, or this Home Assistant has never heard of the
-    # new key: the old one still says where the device belongs.
+    # Setup has not registered the panel yet: no link at all, rather than a
+    # deprecated or wrong one.
     coord.hub_device_id = None
     info = coord.device_info(BLE_MGMT)
-    assert info["via_device"] == ("truma_inetx", coord.unique_id)
     assert "via_device_id" not in info
+    assert "via_device" not in info
 
     coord.hub_device_id = "panel-device-id"
-    info = coord.device_info(BLE_MGMT)
-    assert info["via_device_id"] == "panel-device-id"
-    # Never both: Home Assistant would have two answers to one question.
-    assert "via_device" not in info
+    assert coord.device_info(BLE_MGMT)["via_device_id"] == "panel-device-id"
 
 
 def test_a_device_that_names_itself_there_keeps_its_own_name() -> None:
@@ -449,7 +472,10 @@ def test_a_write_is_addressed_to_the_device_the_entity_belongs_to() -> None:
     reads the destination out of the frame the transport was handed.
     """
     coord = _Coord()
-    client = _Client()
+    # A device that publishes what it is told, so this test is about where the
+    # frame goes and not about whether the write landed -- that has its own
+    # tests below.
+    client = _Client(echo=coord)
     coord._client = client
     _report(coord, ROOF_AC, "AirCooling", "TgtTemp", 220)
 
@@ -478,6 +504,115 @@ def test_a_write_a_device_says_it_will_refuse_is_not_sent() -> None:
     else:
         raise AssertionError("a value the device rejects was sent anyway")
     assert client.sent == [], "the frame went out before being validated"
+
+
+def test_a_write_the_panel_has_not_applied_yet_is_not_an_error() -> None:
+    """Measured on the van 2026-11-29: the panel defers writes, it does not drop them.
+
+    The fault reported as "it does not really work" is real -- the owner sets
+    5 °C and Home Assistant keeps showing 90 -- but the cause is not loss. Timed
+    on the van while the panel was in that state, the written value reached the
+    bus **later**, every time: 9.4 s, 3.5 min, 4.9 min, 9.7 min, ~13 min and
+    ~13 min across one day (timings that needed nobody at the panel; a later-looking
+    74-minute case was withdrawn when the owner said he had set those values by hand).
+    Nothing here is a queue -- there is no buffer in this integration and none
+    in Home Assistant; the panel holds the write and applies it when it will.
+
+    So an unconfirmed write is neither an error nor evidence of a broken
+    session. Declaring failure (and ending the session, which is what 0.10.0b3
+    did) turns a delayed success into a false alarm, costs a reconnect, and --
+    measured -- changes nothing: the three deferred writes of 2026-11-29 all
+    arrived on sessions that were healthy the whole time.
+
+    It is still worth reporting, once, in words: "not published yet", with the
+    stale value, so the log explains a read that looks stuck.
+    """
+    coord = _Coord()
+    client = _Client()  # acks the transport, publishes nothing yet
+    coord._client = client
+    _report(coord, COMBI, "AirHeating", "TgtTemp", 90)
+
+    records: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Capture(level=logging.WARNING)
+    COORD.LOGGER.addHandler(handler)
+    previous = getattr(COORD, "_WRITE_CONFIRM_TIMEOUT", 5.0)
+    COORD._WRITE_CONFIRM_TIMEOUT = 0.3
+    try:
+        # The whole point: this must not raise.
+        asyncio.run(coord.async_write(COMBI, "AirHeating", "TgtTemp", 50))
+    finally:
+        COORD._WRITE_CONFIRM_TIMEOUT = previous
+        COORD.LOGGER.removeHandler(handler)
+
+    said = " ".join(r.getMessage() for r in records if r.levelno == logging.WARNING)
+    assert "is not published yet" in said, (
+        "a deferred write must be reported as pending, in words -- the log is "
+        f"the only thing that explains the stale value. Got: {said!r}"
+    )
+    assert "discard" not in said, (
+        f"the measured cause is deferral, not loss; 'discarded' is wrong: {said!r}"
+    )
+
+    assert client.sent, "the frame never went out, so nothing was measured"
+    assert not client.abandoned, (
+        "the session was ended for a write the panel simply has not applied "
+        "yet, and three measured deferrals arrived on healthy sessions"
+    )
+    assert coord._writes_unconfirmed == 1, (
+        "a deferred write was not counted, so nothing can say how often the "
+        "panel does this"
+    )
+    assert coord._bus.device(COMBI).get("AirHeating", "TgtTemp") == 90, (
+        "the entity must keep mirroring the bus, not the request -- an "
+        "optimistic value would hide the very delay being reported"
+    )
+
+
+def test_a_write_the_device_republishes_is_confirmed() -> None:
+    """The other half: the wait ends when the value arrives, not on a timer.
+
+    A device that publishes the value a moment later is a *successful* write,
+    however slow -- so the check must be driven by the republish and must not
+    turn a slow device into an error.
+    """
+    coord = _Coord()
+    client = _Client()
+    coord._client = client
+    _report(coord, COMBI, "AirHeating", "TgtTemp", 90)
+
+    async def scenario() -> None:
+        async def obey() -> None:
+            await asyncio.sleep(0.05)
+            _report(coord, COMBI, "AirHeating", "TgtTemp", 50)
+
+        task = asyncio.ensure_future(obey())
+        await coord.async_write(COMBI, "AirHeating", "TgtTemp", 50)
+        await task
+
+    asyncio.run(scenario())
+    assert coord._bus.device(COMBI).get("AirHeating", "TgtTemp") == 50
+    assert not client.abandoned, "a write that landed ended the session"
+
+
+def test_a_write_of_a_value_nothing_publishes_is_not_waited_on() -> None:
+    """A one-shot command has nothing to compare against, and must still send.
+
+    ``ErrorReset.Req`` and friends are write-only: no device ever publishes
+    them, so waiting for a republish would turn every one of them into a
+    timeout. The write is judged by its effect elsewhere on the bus.
+    """
+    coord = _Coord()
+    client = _Client()
+    coord._client = client
+
+    asyncio.run(coord.async_write(COMBI, "ErrorReset", "Req", 1))
+    assert [frame["dest"] for frame in client.sent] == [COMBI]
+    assert not client.abandoned
 
 
 def test_a_download_names_the_devices_the_way_they_are_quoted() -> None:
@@ -663,6 +798,43 @@ def test_a_name_that_arrives_late_reaches_the_device_registry() -> None:
 
     assert entry.name == "Truma LevelControl Links"
     assert entry.model == "Truma LevelControl"
+
+
+def test_the_device_lookup_is_scoped_to_this_entry() -> None:
+    """The registry lookup must not go through the deprecated API.
+
+    Measured on the van 2026-10-26 on Home Assistant 2026.10.3: every session
+    start logged, from the name reconciliation in ``coordinator.py``,
+
+        Detected that custom integration 'truma_inetx' calls
+        `device_registry.async_get_device`, which is deprecated ... This will
+        stop working in Home Assistant 2027.8.0
+
+    ``async_get_device_by_identifier`` replaced it and takes the config entry
+    as well, which is the scope this lookup always wanted: the identifier is
+    built from this entry's own ``unique_id``, and the deprecation exists
+    because an identifier stopped being unique across config entries -- two
+    entries can carry the same one, and the old call would return whichever it
+    met first.
+    """
+    stubs.DEVICE_REGISTRY.clear()
+    coord = _Coord()
+    coord._bus.discovered = True
+    registry = stubs.DEVICE_REGISTRY
+    _report(coord, BOTTLE_LEFT, "GasBtl", "FillLevelP", 49)
+    registry.async_get_or_create(**coord.device_info(BOTTLE_LEFT))
+    _report(coord, BOTTLE_LEFT, "Identify", "Name", "Truma LevelControl")
+    _report(coord, BOTTLE_LEFT, "GasBtl", "Name", "Links")
+    coord.async_sync_device_names()
+
+    wanted = ("truma_inetx", f"{coord.unique_id}_{BOTTLE_LEFT:04X}")
+    assert registry.by_identifier, "the entry-scoped lookup was never used"
+    assert set(registry.by_identifier) == {(wanted, coord.config_entry.entry_id)}, (
+        registry.by_identifier
+    )
+    assert registry.deprecated_calls == 0, (
+        "the deprecated registry call still runs, and it warns on every startup"
+    )
 
 
 def test_a_device_name_does_not_go_backwards() -> None:

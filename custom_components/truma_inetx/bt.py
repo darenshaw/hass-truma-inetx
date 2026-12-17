@@ -36,7 +36,7 @@ from bleak.backends.device import BLEDevice
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN, LOGGER, has_truma_uuid, looks_like_panel
+from .const import DOMAIN, LOGGER, describe_scan_modes, scan_mode_report, has_truma_uuid, looks_like_panel, ISSUE_PANEL_UNNAMED
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -123,6 +123,16 @@ SWEEP_DEADLINE = 30.0
 SWEEP_RETRY_PAUSE = 2.0
 _SWEEP_LAST = f"{DOMAIN}_name_sweep"
 
+# How often the "names cannot arrive" warning may be repeated.
+NAMELESS_WARN_COOLDOWN = 600.0
+_NAMELESS_WARNED = f"{DOMAIN}_nameless_warned"
+# How long a nameless advertisement is tolerated before it is called a problem.
+# On an AUTO scanner the radio is passive between scheduled windows and turns
+# active when asked, so a nameless advert is the *normal* state for a few
+# seconds; only a nameless panel that outlives the windows we ask for is news.
+NAMELESS_GRACE = 120.0
+_NAMELESS_SINCE = "nameless_since"
+
 
 def any_panel_named(hass: HomeAssistant) -> bool:
     """Whether some advertisement that looks like a panel now carries a name.
@@ -180,10 +190,7 @@ async def async_sweep_for_names(
     a host that is already active-scanning, and cannot rescue one pinned to
     passive: no window is ever opened there and no name is ever learnt.
     """
-    try:
-        from homeassistant.components.bluetooth import async_request_active_scan
-    except ImportError:  # pragma: no cover - Home Assistant before 2026.9
-        return False
+    from homeassistant.components.bluetooth import async_request_active_scan
     now = time.monotonic()
     last = hass.data.get(_SWEEP_LAST)
     if cooldown and last is not None and now - last < cooldown:
@@ -207,6 +214,102 @@ async def async_sweep_for_names(
             )
             return True
         await asyncio.sleep(SWEEP_RETRY_PAUSE)
+
+
+def warn_about_names(hass, address: str, info: object | None = None) -> bool:
+    """Say once, in plain words, why a nameless panel cannot be offered.
+
+    A user reading "the panel is not discovered" has no way to know that the
+    reason is a scan mode two layers below this integration. Say the mode, say
+    what follows from it, and do not repeat it every advertisement.
+
+    Also raises the Repairs entry, because the discovery card is shown once and a
+    user who was not looking at that moment would otherwise see nothing at all.
+
+    ``info`` is the advertisement, when the caller has it: what it carried is
+    worth recording, since a panel nobody can name is exactly the case where the
+    next person needs to know what the air actually had on it.
+    """
+    now = time.monotonic()
+    since = hass.data.setdefault(DOMAIN, {}).setdefault(_NAMELESS_SINCE, {})
+    key = address.upper()
+    first_seen = since.setdefault(key, now)
+    pinned = any(
+        str(entry.get("requested") or "") == "passive"
+        for entry in scan_mode_report(hass)
+    )
+    # An adapter pinned passive will never open a window, so waiting is pointless
+    # and the warning is due now. On any other mode, wait out the grace first:
+    # AUTO is passive most of the time and opens a window when asked, and a
+    # warning about the normal state would be noise nobody could act on.
+    if not pinned and now - first_seen < NAMELESS_GRACE:
+        return False
+    last = hass.data.get(_NAMELESS_WARNED)
+    if last is not None and now - last < NAMELESS_WARN_COOLDOWN:
+        return False
+    hass.data[_NAMELESS_WARNED] = now
+    LOGGER.warning(
+        "Truma: the panel at %s advertises without a name, so there is no "
+        "discovery card to offer. A name arrives only in a scan response, and "
+        "that needs an active scan. Scanners: %s; advert carried: uuid(s) %s, "
+        "manufacturer %s",
+        address,
+        describe_scan_modes(hass),
+        list(getattr(info, "service_uuids", []) or []),
+        {
+            hex(int(mid)): bytes(payload).hex()
+            for mid, payload in (getattr(info, "manufacturer_data", {}) or {}).items()
+        },
+    )
+    _raise_unnamed_issue(hass, address)
+    return True
+
+
+def _raise_unnamed_issue(hass, address: str) -> None:
+    """Put "heard but unnameable" in Settings -> Repairs, where it stays put.
+
+    The discovery card is offered once per run; someone who was not looking at
+    the right moment would otherwise see nothing at all, and this state persists
+    until the scan mode changes. The issue carries the address and the scanner
+    modes, and :func:`note_named` deletes it as soon as the panel says who it is.
+
+    Best effort throughout: a diagnostic must never take discovery down with it,
+    and the import is local so that this module still loads where Home Assistant
+    is not installed (the offline test harness).
+    """
+    try:
+        from homeassistant.helpers import issue_registry as ir
+    except Exception as exc:  # noqa: BLE001 - no repairs without Home Assistant
+        LOGGER.debug("Truma: no issue registry here: %s", exc)
+        return
+    try:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            ISSUE_PANEL_UNNAMED,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_PANEL_UNNAMED,
+            translation_placeholders={
+                "address": address.upper(),
+                "scanners": describe_scan_modes(hass),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - best effort
+        LOGGER.debug("Truma: could not raise the nameless-panel issue: %s", exc)
+
+
+def note_named(hass, address: str) -> None:
+    """The panel has a name now: the nameless episode, if any, is over."""
+    since = hass.data.get(DOMAIN, {}).get(_NAMELESS_SINCE)
+    if since:
+        since.pop(address.upper(), None)
+    try:
+        from homeassistant.helpers import issue_registry as ir
+
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_PANEL_UNNAMED)
+    except Exception as exc:  # noqa: BLE001 - best effort, and no HA offline
+        LOGGER.debug("Truma: could not clear the nameless-panel issue: %s", exc)
 
 
 async def async_known_name(address: str) -> str | None:
@@ -298,16 +401,126 @@ def _panel_infos(hass: HomeAssistant, name: str) -> list:
     ]
 
 
+def async_panel_heard_recently(
+    hass: HomeAssistant, name: str, max_age: float | None = None
+) -> bool:
+    """Return True only when the panel's freshest advert is *recent*.
+
+    ``async_panel_advertising`` answers "is there an advert in the store", which
+    is not the same question: Home Assistant keeps an entry for hours, and a host
+    that has stopped hearing the panel altogether still holds the last one. That
+    distinction was measured on the van on 2026-10-26 — with the ESP proxy's
+    advertisement stream stalled and no other scanner listening, three connect
+    timeouts were counted as refusals and told the user to clear the panel's
+    device list, while bluetoothd logged **zero** refusals. A stale entry must
+    therefore not be able to accuse the panel.
+    """
+    infos = _panel_infos(hass, name)
+    newest = max((info.time for info in infos), default=None)
+    if newest is None:
+        return False
+    return (time.monotonic() - newest) <= (STALE_ADVERT_SECONDS if max_age is None else max_age)
+
+
+def async_watch_adverts(hass: HomeAssistant, on_advert) -> Callable[[], None] | None:
+    """Call ``on_advert`` for every advertisement this host hears, whatever it is.
+
+    The only way to tell "the panel is switched off" from "this host stopped
+    hearing Bluetooth at all": both make the panel unheard, and only the second
+    is a fault the user can do nothing about by walking to the van. Home
+    Assistant's per-device cache cannot answer it, because a host that hears
+    nothing still holds yesterday's entries.
+
+    Registered with ``BluetoothScanningMode.PASSIVE`` so watching for a *symptom*
+    never changes what the radio is asked to do -- a watcher that demanded active
+    scanning would be the fault it is trying to detect.
+
+    Returns an unsubscribe callable, or ``None`` when this Home Assistant cannot
+    offer the callback (an older release, or the integration is not loaded):
+    the caller then simply never raises the card. Degrading quietly is the right
+    answer here -- an unanswerable question must not become a false alarm.
+    """
+    try:
+        from homeassistant.components.bluetooth import (
+            BluetoothCallbackMatcher,
+            BluetoothScanningMode,
+            async_register_callback,
+        )
+    except Exception as exc:  # noqa: BLE001 - optional capability, never fatal
+        LOGGER.debug("Truma: cannot watch advertisements: %s", exc)
+        return None
+    try:
+        return async_register_callback(
+            hass,
+            # No matcher keys: every advertisement, from every scanner.
+            lambda service_info, change: on_advert(),
+            BluetoothCallbackMatcher(),
+            BluetoothScanningMode.PASSIVE,
+        )
+    except Exception as exc:  # noqa: BLE001 - as above
+        LOGGER.debug("Truma: could not register the advertisement watcher: %s", exc)
+        return None
+
+
+def async_panel_heard_unnamed(hass: HomeAssistant, name: str) -> bool:
+    """True when the panel is heard but nothing on air carries its name.
+
+    The state that makes "reload the Bluetooth integration" the wrong advice:
+    with a passively configured scanner the name cannot arrive at all, however
+    often the resolver is reset, and the cure is the scanning mode (or a proxy).
+    """
+    infos = _panel_infos(hass, name)
+    return bool(infos) and not any(i.name == name for i in infos)
+
+
+def connectable_scanners(hass: HomeAssistant) -> list[str] | None:
+    """Names of the scanners this host can actually **connect** through.
+
+    ``None`` is not ``[]``, and the difference decides whether a user is told
+    something true or something hurtful: an older Home Assistant without
+    ``async_current_scanners`` cannot answer, and "cannot tell" must never be
+    read as "there is no radio on this host".
+
+    Exists because a pairing attempt is only worth making when some scanner can
+    reach the panel, and the failure it prevents is not a timeout but a *lie*:
+    measured on the van 2026-10-27 with every scanner disabled, the flow spent
+    ~90 s per submit and then told the user to clear the panel's device list and
+    power-cycle it (``research/truma-status-and-next-steps.md`` §4ak).
+    """
+    try:
+        from homeassistant.components.bluetooth import async_current_scanners
+    except Exception as exc:  # noqa: BLE001 - older HA, or bluetooth not loaded
+        LOGGER.debug("Truma: cannot read the scanner list: %s", exc)
+        return None
+    try:
+        scanners = async_current_scanners(hass)
+    except Exception as exc:  # noqa: BLE001 - as above
+        LOGGER.debug("Truma: cannot read the scanner list: %s", exc)
+        return None
+    if scanners is None:
+        return None
+    return [
+        str(getattr(scanner, "name", None) or getattr(scanner, "source", "a scanner"))
+        for scanner in scanners
+        if bool(getattr(scanner, "connectable", False))
+    ]
+
+
 def async_panel_advertising(hass: HomeAssistant, name: str) -> bool:
-    """Return True when the panel is being heard at all, by any scanner.
+    """Return True when the panel is being heard **now**, by any scanner.
 
     Separates the two reasons :func:`async_resolve_device` returns ``None``:
     we hear the panel but nothing connectable can reach it, versus we hear
     nothing at all (panel off, out of range, or asleep). They are
     indistinguishable to the resolver and need opposite advice, so only the
     first should ever tell a user to go buy hardware.
+
+    "Heard at all" means heard **recently** — see :func:`async_panel_heard_recently`.
+    Home Assistant keeps an advert in its store for hours, so a host that has
+    stopped hearing the panel still holds the last one; on 2026-10-26 that made
+    this answer "yes" through a stalled proxy and mis-routed two cards.
     """
-    return bool(_panel_infos(hass, name))
+    return async_panel_heard_recently(hass, name)
 
 
 # The panel puts two kinds of address on air. The identity address never

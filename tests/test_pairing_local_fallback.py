@@ -226,6 +226,7 @@ class _Bluez:
         pairs_after: int | None = None,
         hangs_on: str | None = None,
         stale_after: int | None = None,
+        leftover_link: bool = False,
     ):
         self.paired = paired
         self.accepts = accepts
@@ -251,6 +252,10 @@ class _Bluez:
         # Whether BlueZ currently holds a link to the panel. Pair() opens one
         # and keeps it, which is what _release_link exists to undo.
         self.connected = False
+        # ...and a failed Pair() can leave one behind just as well: measured on
+        # the van 2026-10-25, a Reconfigure with the panel idle left an ACL in
+        # BT_CONFIG that Device1 still reported as Connected: no.
+        self.connected = leftover_link
         # A leftover object for the identity address with no RSSI behind it,
         # beside the RPA the panel is really on -- the van's state after a
         # bond was dropped.
@@ -472,6 +477,28 @@ class _Device:
         self.address = address
 
 
+class _Link:
+    """A live client as ``establish_connection`` returns one (local adapter)."""
+
+    def __init__(self, *, bonds: bool) -> None:
+        self.bonds = bonds
+        self.calls: list[str] = []
+
+    async def pair(self) -> None:
+        self.calls.append("pair")
+        if not self.bonds:
+            raise RuntimeError("[org.bluez.Error.AuthenticationFailed]")
+
+    async def start_notify(self, *_a, **_kw) -> None:
+        self.calls.append("start_notify")
+
+    async def stop_notify(self, *_a, **_kw) -> None:
+        self.calls.append("stop_notify")
+
+    async def disconnect(self) -> None:
+        self.calls.append("disconnect")
+
+
 class _StopTest(Exception):
     """Ends a loop that is meant to run until its deadline."""
 
@@ -486,10 +513,23 @@ def _run_ensure_bonded(
     connect_delay: float = 0.0,
     fresh_addresses: bool = False,
     bonds: bool = False,
+    own_the_link: bool = False,
+    link_bonds: bool = False,
+    local_link: bool = False,
+    may_forget: bool = False,
+    forget_ok: bool = True,
     stop_after: int = 200,
 ):
     """Drive ``ensure_bonded`` and report what it tried and where it went."""
-    log: dict = {"tried": [], "handover": [], "budget": [], "bonded_over_link": 0}
+    log: dict = {
+        "tried": [],
+        "handover": [],
+        "budget": [],
+        "bonded_over_link": 0,
+        "links": [],
+        "local_bond": 0,
+        "forgot": [],
+    }
 
     def resolve(_hass, _name, *, avoid=(), local_only=False, prefer_identity=False):
         if local_only:
@@ -516,16 +556,34 @@ def _run_ensure_bonded(
             await asyncio.sleep(connect_delay)
         if not connects:
             raise RuntimeError(NO_SERVICES)
-        return object()
+        link = _Link(bonds=link_bonds)
+        log["links"].append(link)
+        return link
 
-    async def bond_over_link(_name, _client):
+    async def bond_over_link(_name, _client, **_kw):
+        # ``refused`` is the address-suspect signal the budget fix added; this
+        # fake models only whether the bond took, so it never claims one.
         log["bonded_over_link"] += 1
-        return bonds
+        return bonds, False
+
+    async def bond_over_local_link(_name, _client, **_kw):
+        # The exchange itself is exercised directly in
+        # test_bonding_over_a_dialled_link_needs_an_agent_and_proves_the_bond;
+        # here what matters is whether the re-pair path reaches for it at all.
+        log["local_bond"] += 1
+        return link_bonds, False
 
     async def bluez_bond(_name, _address, **kwargs):
         log["handover"].append(kwargs.get("trust_existing_bond"))
         log["budget"].append(kwargs.get("timeout"))
         return True
+
+    async def forget(_bus, path, _name, *, adapter_path=None):
+        log["forgot"].append((path, adapter_path))
+        return forget_ok
+
+    async def open_bus():
+        return types.SimpleNamespace(disconnect=lambda: None)
 
     # Put every one of these back afterwards. _ensure_bonded_bluez is stubbed
     # here and exercised for real in part two, and a leak between the two reads
@@ -533,10 +591,17 @@ def _run_ensure_bonded(
     patches = {
         "async_resolve_device": resolve,
         "establish_connection": connect,
-        "client_is_proxy": lambda _client: True,
         "_bond_over_link": bond_over_link,
+        "_bond_over_local_link": bond_over_local_link,
         "_ensure_bonded_bluez": bluez_bond,
+        # Consent-gated: the host's own dead key is dropped with RemoveDevice,
+        # which needs a D-Bus connection of its own.
+        "_forget": forget,
+        "MessageBus": lambda **_kw: types.SimpleNamespace(connect=open_bus),
         "async_has_proxy_route": lambda *_a, **_k: has_proxy,
+        # Which transport the client in hand came from. A local link is the case
+        # that used to drop the link and hand the bond to Device1.Pair().
+        "client_is_proxy": lambda _client: not local_link,
         # The loop's back-off is wall-clock seconds and its deadline is not;
         # skip most of the waiting without touching asyncio.wait_for, which the
         # D-Bus helpers still need.
@@ -549,7 +614,13 @@ def _run_ensure_bonded(
     async def main():
         try:
             return await pairing.ensure_bonded(
-                object(), PANEL, IDENTITY, adapter_path=HCI0, timeout=0.25
+                object(),
+                PANEL,
+                IDENTITY,
+                adapter_path=HCI0,
+                timeout=0.25,
+                own_the_link=own_the_link,
+                may_forget_bond=may_forget,
             )
         except _StopTest:
             return None, None
@@ -559,6 +630,199 @@ def _run_ensure_bonded(
     finally:
         for name, value in saved.items():
             setattr(pairing, name, value)
+
+
+def test_a_re_pair_that_cannot_dial_still_bonds_through_bluez(pairing) -> None:
+    """With consent, a panel that will not answer links is still bonded through BlueZ.
+
+    The case this exists for: the panel's device list was cleared, so it holds no
+    bond and drops every link -- #26's shape, and the state a S3 repair leaves.
+    The user ticking the forget-bond box is what says so; without it the
+    fallback must not run (below).
+    """
+    (bonded, client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=False,
+        own_the_link=True,
+        local_link=True,
+        may_forget=True,
+    )
+    assert bonded is True
+    assert client is None, "the BlueZ path holds no link to hand off"
+    assert log["handover"] == [False], (
+        f"gave up without bonding at all: {log['handover']}"
+    )
+    assert log["local_bond"] == 0, "claimed a link it never had"
+
+
+def test_a_refusing_panel_is_not_asked_again_without_consent(pairing) -> None:
+    """A panel that refuses links must not be escalated to the Pair() loop.
+
+    "No link could be dialled" has two readings and opposite cures: a cleared
+    device list (no bond at all) or a panel that has dropped *our key* and
+    answers 0x0E. The second is what the van did on 2026-10-25, and asking it
+    again for 38 s left it refusing everything with an ACL in BT_CONFIG behind.
+    Only consent separates them, and consent is the checkbox.
+    """
+    (bonded, client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=False,
+        own_the_link=True,
+        local_link=True,
+        may_forget=False,
+    )
+    assert bonded is False
+    assert client is None
+    assert log["handover"] == [], (
+        f"bonded through BlueZ with no consent to forget: {log['handover']}"
+    )
+
+
+def test_a_re_pair_bonds_over_the_link_home_assistant_dialled(pairing) -> None:
+    """A re-pair must use the connection it already has, not open a second one.
+
+    `Device1.Pair()` dials the panel itself. On a host whose own adapter is
+    connecting, that made two diallers for one panel: our link was dropped so
+    BlueZ could have its own, BlueZ kept it afterwards (`Connected: no`,
+    an ACL nothing could close), and the panel was asked for a bond ~60 times a
+    minute while it was not in add-device mode.
+
+    The link is already up and encrypted-capable, so the Just Works exchange can
+    run over it, and the same link then carries the session.
+    """
+    (bonded, client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=True,
+        own_the_link=True,
+        local_link=True,
+        link_bonds=True,
+    )
+    assert bonded is True
+    assert client is not None, "the link that bonded was not handed on"
+    assert log["local_bond"] == 1, "never asked to bond over the link in hand"
+    assert "disconnect" not in client.calls, "closed the link it just bonded"
+    assert log["handover"] == [], (
+        f"escalated to a second dialler while holding a link: {log['handover']}"
+    )
+
+
+def test_a_re_pair_the_panel_refuses_is_not_escalated_to_a_pair_storm(pairing) -> None:
+    """When the panel refuses, stop -- do not start the `Pair()` loop.
+
+    Measured on the van 2026-10-25: with the panel idle, `Reconfigure` spent
+    sixty seconds re-asking for a bond, the panel stopped honouring our key
+    entirely (47 x HCI 0x0E in six minutes), and an ACL was left behind.
+    A re-pair that cannot bond over its own link reports failure and lets go.
+    """
+    (bonded, client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=True,
+        own_the_link=True,
+        local_link=True,
+        link_bonds=False,
+    )
+    assert bonded is False
+    assert client is None
+    assert log["handover"] == [], f"fell back to Device1.Pair(): {log['handover']}"
+    assert log["links"], "never dialled at all"
+    assert "disconnect" in log["links"][0].calls, (
+        "left the link open after refusing to bond over it"
+    )
+
+
+def test_consent_drops_this_hosts_dead_key_and_dials_again(pairing) -> None:
+    """A full-looking record the panel has forgotten cannot be repaired by retrying.
+
+    Measured on the van 2026-10-27, and it is the reason this test exists: the
+    panel was armed and its device list cleared, this host still held a complete
+    record (IRK + both LTKs + signature keys), and `Reconfigure` spent its whole
+    timeout dialling. **Twenty connects, zero SMP frames** -- BlueZ tried to
+    encrypt with the stale LTK instead of running a fresh exchange, and the panel
+    answered HCI 0x0E (`bluetoothd`: `device_bonding_complete() status 0x0e`).
+    With that record removed by hand, the same press bonded in **9 SMP frames**.
+
+    So the consent the card asks for has to reach *this* branch, not only the
+    "no link could be dialled" one: drop the host's half, redial, bond again.
+    """
+    (bonded, client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=True,
+        own_the_link=True,
+        local_link=True,
+        link_bonds=False,
+        may_forget=True,
+    )
+    assert len(log["forgot"]) == 1, (
+        f"consent was given and the dead key was not dropped: {log['forgot']}"
+    )
+    assert log["forgot"][0][0] == DEV, "dropped a bond that is not the panel's"
+    assert log["local_bond"] >= 2, (
+        "dropped the record but never dialled again -- the redial is the point"
+    )
+    assert "disconnect" in log["links"][0].calls, "kept the link it abandoned"
+
+
+def test_the_dead_key_is_dropped_once_and_only_with_consent(pairing) -> None:
+    """Two things a destructive act must never do: repeat, or happen unbidden."""
+    (_bonded, _client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=True,
+        own_the_link=True,
+        local_link=True,
+        link_bonds=False,
+        may_forget=False,
+    )
+    assert log["forgot"] == [], "dropped the host's bond with no consent given"
+
+    # Consent given, the panel refuses every time: one removal, then stop
+    # spending it. A second one would be a RemoveDevice storm.
+    (_bonded2, _client2), log2 = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        connects=True,
+        own_the_link=True,
+        local_link=True,
+        link_bonds=False,
+        may_forget=True,
+    )
+    assert len(log2["forgot"]) == 1, (
+        f"the consent was spent more than once: {len(log2['forgot'])} removals"
+    )
+
+
+def test_a_first_pairing_still_bonds_before_dialling(pairing) -> None:
+    """#26 is untouched: with no bond known, bonding still comes first.
+
+    A panel with no bond drops every link it is offered, so a proxyless host
+    has nothing to learn from dialling -- that is the whole of #26. Only the
+    re-pair path (an entry that already has a bond) may dial first.
+    """
+    (bonded, client), log = _run_ensure_bonded(
+        pairing,
+        addresses=[IDENTITY],
+        bluez_sees=True,
+        has_proxy=False,
+        own_the_link=False,
+    )
+    assert bonded is True
+    assert client is None, "the BlueZ path holds no link to hand off"
+    assert log["handover"] == [False], (
+        f"expected one hand-over with the bond unproven: {log['handover']}"
+    )
+    assert log["tried"] == [], f"dialled before bonding: {log['tried']}"
 
 
 def test_a_panel_that_refuses_every_link_is_bonded_through_bluez(pairing) -> None:
@@ -714,6 +978,7 @@ def _run_bluez_bond(
     timeout: float = 1.0,
     adapter_path: str | None = HCI0,
     pending_limit: float | None = None,
+    may_forget: bool = False,
 ):
     """Drive the real ``_ensure_bonded_bluez`` against a fake BlueZ."""
     saved = {
@@ -740,6 +1005,7 @@ def _run_bluez_bond(
                 timeout=timeout,
                 hass=object(),
                 trust_existing_bond=trust,
+                may_forget_bond=may_forget,
             )
         )
     finally:
@@ -755,7 +1021,7 @@ def test_a_stale_bond_is_dropped_only_after_the_panel_refuses(pairing) -> None:
     Only then is the bond dropped, and the pass after it bonds clean.
     """
     bluez = _Bluez(paired=True, accepts=True)
-    assert _run_bluez_bond(pairing, bluez, trust=False) is True
+    assert _run_bluez_bond(pairing, bluez, trust=False, may_forget=True) is True
     pairs = [c for c in bluez.calls if c in ("pair", "remove")]
     assert pairs[0] == "pair", f"removed before asking the panel: {bluez.calls}"
     assert pairs.count("remove") == 1, f"removed more than once: {bluez.calls}"
@@ -763,6 +1029,25 @@ def test_a_stale_bond_is_dropped_only_after_the_panel_refuses(pairing) -> None:
     # The procedure the reporter's host never reached at all.
     assert "register_agent" in bluez.calls
     assert "unregister_agent" in bluez.calls
+
+
+def test_a_working_bond_survives_an_unarmed_attempt(pairing) -> None:
+    """The A2 regression: an attempt with the panel idle must not cost the bond.
+
+    A panel whose add-device screen is not up refuses a link exactly as a panel
+    that has forgotten this host does -- BlueZ answers ``AlreadyExists`` or
+    ``AuthenticationFailed`` for both -- so "the panel refused while BlueZ
+    claims a bond" is not evidence of a stale key. Acting on it anyway removed a
+    working bond and then failed (proven offline 2026-10-22; this is what
+    pressing the documented Reconfigure button with an idle panel used to do).
+    Removal therefore requires the caller to ask, and the config flow maps that
+    to the user ticking the forget-bond box after a failed attempt. Without
+    that consent: pair, fail, and leave the key where it is.
+    """
+    bluez = _Bluez(paired=True, accepts=True)
+    assert _run_bluez_bond(pairing, bluez, trust=False) is False
+    assert "remove" not in bluez.calls, f"removed without consent: {bluez.calls}"
+    assert bluez.paired is True, "the host's bond is gone and nothing re-made it"
 
 
 def test_a_pairing_left_on_the_old_address_is_called_off(pairing) -> None:
@@ -777,7 +1062,7 @@ def test_a_pairing_left_on_the_old_address_is_called_off(pairing) -> None:
     The loop sat out the whole 60 s watching a call that could not finish.
     """
     bluez = _Bluez(paired=True, accepts=True, hangs_on=DEV, stale_after=2)
-    assert _run_bluez_bond(pairing, bluez, trust=False) is True
+    assert _run_bluez_bond(pairing, bluez, trust=False, may_forget=True) is True
     assert "cancel_pairing" in bluez.calls, (
         f"waited out a pairing on an address nothing answers: {bluez.calls}"
     )
@@ -820,7 +1105,7 @@ def test_the_parameters_follow_the_panel_and_are_not_reloaded_per_poll(
     """
     MGMT.loads.clear()
     bluez = _Bluez(paired=True, accepts=True, hangs_on=DEV, stale_after=2)
-    assert _run_bluez_bond(pairing, bluez, trust=False) is True
+    assert _run_bluez_bond(pairing, bluez, trust=False, may_forget=True) is True
     loaded = [(addr, kind) for _i, addr, kind, _p in MGMT.loads]
     assert (RPA, 2) in loaded, f"never loaded for the live RPA: {loaded}"
     assert loaded.count((RPA, 2)) == 1, f"reloaded per poll: {loaded}"
@@ -944,7 +1229,7 @@ def test_a_refused_removal_is_attempted_once_and_claims_nothing(pairing) -> None
     retrying a D-Bus call that has already said no.
     """
     bluez = _Bluez(paired=True, accepts=True, removable=False)
-    assert _run_bluez_bond(pairing, bluez, trust=False) is False
+    assert _run_bluez_bond(pairing, bluez, trust=False, may_forget=True) is False
     assert bluez.calls.count("remove") == 1, f"retried the removal: {bluez.calls}"
     assert bluez.calls.count("pair") > 1, "should have kept asking the panel"
 
@@ -998,6 +1283,67 @@ def test_nothing_is_disconnected_when_no_link_is_up(pairing) -> None:
     assert "disconnect" not in bluez.calls, (
         f"disconnected a link nobody had: {bluez.calls}"
     )
+
+
+def test_a_failed_attempt_releases_the_link_it_opened(pairing) -> None:
+    """A re-pair the panel refuses must not leave its own half-open link behind.
+
+    Measured on the van 2026-10-25: `Reconfigure` against an idle panel left an
+    ACL at handle 3840 in BT_CONFIG with ``Device1`` still reporting
+    ``Connected: no``, and nothing afterwards could connect. ``_release_link``
+    exists for exactly this link, but it was only reached on the paths that
+    report a bond -- so the failure path stopped discovery, unregistered the
+    agent, dropped the bus and walked away from a link nobody owned.
+
+    The caller still gets ``False``: nothing is claimed about the panel, and the
+    bond is untouched. Only the link goes.
+    """
+    bluez = _Bluez(paired=True, accepts=True, leftover_link=True)
+    assert _run_bluez_bond(pairing, bluez, trust=False) is False
+    assert "disconnect" in bluez.calls, (
+        f"left the failed attempt's link up: {len(bluez.calls)} calls, "
+        f"none of them 'disconnect'"
+    )
+    assert bluez.connected is False
+    # And the bond that was already there is still there.
+    assert bluez.paired is True
+    assert "remove" not in bluez.calls, f"removed without consent: {bluez.calls}"
+
+
+def test_bonding_over_a_dialled_link_needs_an_agent_and_proves_the_bond(pairing) -> None:
+    """The exchange over a link we hold: agent first, pair, prove it, clean up.
+
+    ``client.pair()`` is ``Device1.Pair()``, and that only completes if something
+    answers the Just Works confirmation -- so the agent has to be registered
+    before the call and gone afterwards. Proving the bond is the protected
+    characteristic write ``_bond_over_link`` already uses: a CCCD write only
+    lands on an encrypted link.
+    """
+    bluez = _Bluez(paired=False, accepts=True)
+    link = _Link(bonds=True)
+    saved = {
+        name: getattr(pairing, name)
+        for name in ("MessageBus", "_get_interface", "asyncio")
+    }
+    pairing.MessageBus = _Bus
+    pairing._get_interface = _interfaces(bluez)
+    pairing.asyncio = types.SimpleNamespace(sleep=lambda _s: asyncio.sleep(0))
+    _Bus.current = bluez
+    try:
+        bonded, _refused = asyncio.run(pairing._bond_over_local_link(PANEL, link))
+        assert bonded is True
+    finally:
+        for name, value in saved.items():
+            setattr(pairing, name, value)
+        _Bus.current = None
+    assert "pair" in link.calls, f"never asked for the bond: {link.calls}"
+    assert "start_notify" in link.calls, "claimed a bond it never proved"
+    assert "register_agent" in bluez.calls, "paired with no agent to confirm it"
+    assert "unregister_agent" in bluez.calls, "left a default agent registered"
+    # Asking for the bond is the first thing done over the link; the proof comes
+    # after it. (The fake cannot prove the agent was in place *before* the call,
+    # only that it was offered.)
+    assert link.calls[0] == "pair", f"proved the bond before asking: {link.calls}"
 
 
 def main() -> None:

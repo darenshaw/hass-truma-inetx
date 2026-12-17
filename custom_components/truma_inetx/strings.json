@@ -15,19 +15,38 @@
       "confirm": {
         "description": "Do you want to add the Truma panel {name}?"
       },
+      "pair_unreachable": {
+        "title": "Pair with the Truma panel",
+        "description": "No pairing attempt was made."
+      },
       "pair": {
         "title": "Pair with the Truma panel",
-        "description": "Put the panel {name} into add-device mode (in the Truma InetX app, or on the panel itself), then select **Submit** once. Pairing can take up to a minute.\n\n**If pairing fails, work through these in order:**\n\n1. **Clear the panel's saved Bluetooth device list.** It stores only about four devices and silently rejects new bonds once full. Put the panel back into add-device mode and try again.\n2. **If clearing the list did not help, power-cycle the panel and start over** — switch it off, back on, put it into add-device mode again, and repeat this step. A power-cycle drops stale connections that hold a slot and makes the panel advertise a fresh Bluetooth address, which pairs cleanly. This resolves most stubborn cases.\n\nAlways re-enter add-device mode before each attempt: the panel only accepts a bond while its pairing screen is up."
+        "description": "Put the panel {name} into add-device mode (in the Truma InetX app, or on the panel itself), then select **Submit** once. Pairing can take up to a minute.\n\n**If pairing fails, work through these in order:**\n\n1. **Clear the panel's saved Bluetooth device list.** It stores only about four devices and silently rejects new bonds once full. Put the panel back into add-device mode and try again.\n2. **If clearing the list did not help, power-cycle the panel and start over** — switch it off, back on, put it into add-device mode again, and repeat this step. A power-cycle drops stale connections that hold a slot and makes the panel advertise a fresh Bluetooth address, which pairs cleanly. This resolves most stubborn cases.\n\nAlways re-enter add-device mode before each attempt: the panel only accepts a bond while its pairing screen is up.",
+        "data": {
+          "forget_bond": "Forget this host's existing bond and retry"
+        },
+        "data_description": {
+          "forget_bond": "Tick this only if arming the panel did not help. A panel that is not in add-device mode refuses a pairing attempt in exactly the same way as a panel that has forgotten this Home Assistant, so removing an existing bond on that evidence can destroy a working one. Ticking this discards the bond on this host and pairs from scratch."
+        }
+      },
+      "unnamed": {
+        "title": "Truma panel seen, but it has no name",
+        "description": "A Truma panel is advertising at **{address}**, so it is in range and being heard — but its name is not arriving, and the name is what a Truma entry is keyed on.\n\nThe name travels in a *scan response*, and only an **active** scan asks for one. A scanner that is passively listening therefore never receives it. Nothing is wrong with the panel.\n\nScanners here:\n\n> {scanners}\n\n**To fix it:** enable active scanning on that adapter, or — if it is an ESP32 proxy — set `bluetooth_proxy: active: true` (the official Bluetooth Proxy firmware already does). The panel then appears again, with its name, ready to add."
       }
     },
     "error": {
-      "pairing_failed": "Could not pair with the panel. Put it back into add-device mode and try again. If that fails, clear its saved Bluetooth device list (it holds only about four devices); if clearing the list does not help either, power-cycle the panel, put it into add-device mode again and start over."
+      "no_scanner": "Nothing was attempted: this Home Assistant has no Bluetooth adapter or proxy enabled that can connect, so it cannot reach the panel at all. If you use a Bluetooth proxy, there are TWO entries and both must be enabled: the ESPHome integration (Settings → Devices & services → ESPHome), which opens the connection to the proxy, and the Bluetooth proxy device that ESPHome registers (Settings → Devices & services → Bluetooth). Enabling only the Bluetooth one leaves it on but silent — and that is exactly what this message means. Enabling only the ESPHome one leaves it with no proxy to register. With a local adapter instead, enable it under Settings → Devices & services → Bluetooth. Then submit again. The panel is not at fault here — leave its saved Bluetooth device list alone.",
+      "panel_not_heard": "Nothing was attempted: a Bluetooth adapter is available, but nothing has heard the panel recently. Check that the panel is powered on and within range of the adapter or proxy, then submit again. Leave the panel's saved Bluetooth device list alone — this is not the state that clearing it helps.",
+      "pairing_failed": "Could not pair with the panel. Put it back into add-device mode and try again. If that fails, clear its saved Bluetooth device list (it holds only about four devices); if clearing the list does not help either, power-cycle the panel, put it into add-device mode again and start over.",
+      "pairing_failed_no_bond": "Could not pair, and this Home Assistant held **no bond** to the panel before the attempt — so the panel is either still storing an entry for a host that no longer has its key, or it is not accepting new bonds. On the panel: remove this Home Assistant from its Bluetooth device list, clear that list (it holds only about four devices), then put the panel into add-device mode and try again. If that fails too, power-cycle the panel and repeat.",
+      "bond_still_working": "This Home Assistant already has a working bond to the panel — it is talking to it right now, so nothing was attempted and nothing was changed.\n\nA re-pair is only needed when the panel has forgotten this host. On the panel: remove this Home Assistant, clear its saved device list, then put the panel into add-device mode. Then tick **Forget this host's existing bond and retry** below and continue."
     },
     "abort": {
       "no_devices_found": "No Truma iNet X panels found. Make sure the panel is powered on and in Bluetooth range.",
       "already_configured": "This Truma panel is already configured.",
       "awaiting_name": "Waiting for the Truma panel to advertise its name before pairing.",
-      "reconfigure_successful": "Re-paired with the Truma panel successfully."
+      "reconfigure_successful": "Re-paired with the Truma panel successfully.",
+      "card_in_progress": "A setup dialog for this panel is already open. Use it, or close it and let the panel be discovered again."
     }
   },
   "exceptions": {
@@ -38,7 +57,35 @@
   "issues": {
     "no_route": {
       "title": "Nothing can connect to the Truma panel",
-      "description": "Home Assistant can hear the Truma panel advertising, but none of the Bluetooth adapters or proxies it has can connect to it.\n\nThe panel uses a rotating Bluetooth private address, and it only answers a connect that puts its *current* address on air. Whether that happens depends on the host:\n\n- A Linux kernel below 6.19 does it in software, so a plain local adapter works.\n- From 6.19 onwards the kernel sends the panel's identity address instead, which the panel does not answer. A local adapter then only works if its controller supports LL Privacy and BlueZ has programmed the panel's key into the resolving list, which it currently does not do for this kind of bond. A kernel fix is posted upstream and not yet merged.\n- An ESPHome Bluetooth proxy's controller does it itself, on any host.\n\nCheck that the panel is in range of whichever of these you have, and that nothing else is holding a connection to it. Note that a bond lives on the adapter it was made with: if the adapter or proxy that paired the panel is no longer there, the panel has to be paired again.\n\nHome Assistant chooses which adapter or proxy to connect through by itself; this integration does not pin the panel to one."
+      "description": "Home Assistant can hear the Truma panel advertising, but no adapter or proxy it has can connect to it. Two different faults look like this, and the first one is inside Home Assistant and fixed in a click.\n\n**1. Home Assistant's Bluetooth integration has lost its own view of the panel.** Its advertisement store can hold the panel under one address while the per-address lookup a connect uses is keyed on another, so it reports that nothing can reach a panel it heard seconds ago. Measured on this panel on 2026-10-25: reloading the Bluetooth integration made the session come up straight away, with nothing changed on the host or the panel. Try that first — **Settings → Devices & Services → Bluetooth**, then the **⋮** menu → **Reload**. It costs a few seconds and touches no pairing.\n\n**2. Or this host cannot put the panel's current address on air.** The panel uses a rotating private address and only answers a connect that carries its *current* one. Whether a given host manages that is a property of its controller and kernel: some do it in software, some send the panel's identity address instead (which the panel does not answer), and an ESPHome Bluetooth proxy's controller does it itself. Which side your host is on cannot be read from here, only tested — one installation with a current kernel carries the session locally at 18 of 18 devices — so change nothing else until the reload above has been tried.\n\nIf the reload did not help, check that the panel is in range of whichever adapter or proxy you have, and that nothing else is holding a connection to it. A bond lives on the adapter it was made with: if the adapter or proxy that paired the panel is gone, the panel has to be paired again.\n\nHome Assistant chooses which adapter or proxy to connect through by itself; this integration does not pin the panel to one."
+    },
+    "panel_silent": {
+      "title": "The Truma panel stopped answering",
+      "description": "Home Assistant connected to the Truma panel and the link came up, but every device on its internal bus stayed silent. The panel's radio is working; the panel is not.\n\nThis is not a Bluetooth problem on your side, and reconnecting does not help — on this hardware each attempt leaves it worse, which is why the integration has stopped trying for a while.\n\n**Power-cycle the panel**: switch it off and on again, or pull its fuse for a few seconds. The integration retries every 30 minutes, and this message disappears by itself once the panel answers again."
+    },
+    "panel_refusing": {
+      "title": "The Truma panel refuses to connect",
+      "description": "The panel is advertising and Home Assistant holds a bond for it, but every connection is refused.\n\nEither the panel no longer recognises this Home Assistant — it forgets a paired device if its Bluetooth stack crashes (the panel itself may show something like \"bluetooth not available\" on its screen) — or this host's own record of the bond is incomplete, which happens after a restore or a pairing that only half finished. This card cannot tell the two apart: Home Assistant can see that a bond exists, not whether every key in it is still there.\n\nTo fix it:\n\n1. Open the entry's **⋮** menu and choose **Reconfigure**, and tick **Forget this host's existing bond and retry**.\n2. Put the panel into add-device (pairing) mode when asked, and submit once.\n3. If the panel still refuses afterwards, its Bluetooth has not recovered: power-cycle the panel (off for ten seconds, then on) and try again.\n\nThe host-side re-pair above repairs either half. If the panel still lists an entry for this Home Assistant, removing it first is harmless and makes step 2 more likely to be accepted at the first submit."
+    },
+    "panel_unnamed": {
+      "title": "Truma panel heard, but it cannot be named",
+      "description": "A Truma panel is advertising at **{address}** and Home Assistant is hearing it, but its name is not arriving — and the name is what a Truma entry is keyed on, so no discovery card can offer it for setup.\n\nThe name travels in a *scan response*, and only an **active** scan asks for one. A scanner that is passively listening therefore never receives it. Nothing is wrong with the panel.\n\nScanners here:\n\n> {scanners}\n\n**To fix it:** enable active scanning on that adapter, or — if it is an ESP32 proxy — set `bluetooth_proxy: active: true` (the official Bluetooth Proxy firmware already does). This entry disappears by itself once the panel's name is heard."
+    },
+    "scanner_passive": {
+      "title": "The Bluetooth adapter never asks the Truma panel for its name",
+      "description": "Home Assistant can hear the Truma panel, but nothing it sends carries a name — and the name is what this entry is keyed on. A name only travels in a *scan response*, and this host is configured to scan **passively**, so it will never ask for one: {scanners}.\n\nNothing is wrong with the panel, and reloading or restarting anything will not change this — the request is never made in the first place.\n\n**1. Turn active scanning on.** Settings → Devices & Services → Bluetooth → **⋮** → *Configure* → scanning mode **Active**. For an ESPHome Bluetooth Proxy, set `bluetooth_proxy: active: true` in its YAML instead (the official proxy firmware already scans actively).\n\n**2. Or connect through a proxy that scans actively**, which asks for the scan response on the panel's behalf.\n\nThis message clears itself once a scan response arrives. Background: a controller that refuses `LE Set Scan Parameters` (HCI opcode 0x2013) makes the Bluetooth stack silently fall back to passive scanning — the panel is then audible but nameless, and the fault is in the host's radio, not in the panel."
+    },
+    "host_deaf": {
+      "title": "Home Assistant has stopped hearing Bluetooth",
+      "description": "No Bluetooth device has been heard on this host for about {minutes} minutes — not the Truma panel, not anything else. That is what makes this a fault in the machine running Home Assistant rather than in the panel: a panel that is switched off, asleep or out of range goes quiet on its own, but everything else keeps arriving.\n\n**1. Reload the Bluetooth integration.** Settings → Devices & Services → Bluetooth → **⋮** → *Reload*. It costs a few seconds and touches no pairing.\n\n**2. If the adapter is a USB dongle, unplug it and plug it back in** — a controller that has stopped answering is usually reset by its own power cycle.\n\n**If neither helps, this is outside this integration.** It registers a listener for advertisements and asks Home Assistant to connect; it never starts or stops scanning, never resets an adapter and never restarts Bluetooth. A radio that has stopped answering after a controller refusal (the kernel records `Opcode 0x2013 failed`, which the host log keeps) needs the host itself — that is where to look, and this card will clear by itself once anything is heard again."
+    },
+    "proxy_quiet": {
+      "title": "A Bluetooth proxy has stopped scanning",
+      "description": "The Bluetooth proxy {proxies} has delivered no advertisements for several minutes. The proxy itself is fine — it still answers Home Assistant and it can still connect to other devices — but nothing it hears is reaching Home Assistant any more, so the panel stops updating and a pairing cannot even start. The usual cause is another tool attached to that proxy's ESPHome API — the ESPHome dashboard, a second Home Assistant, or a debugging script: while it holds the advertisement stream, Home Assistant's own is starved, and measured on this van it does not resume when that tool goes away. Close anything like that, then reload the proxy's ESPHome entry: Settings → Devices & Services → ESPHome → the {proxies} entry → ⋮ → Reload. This is a different fault from this host losing Bluetooth altogether, where reloading the Bluetooth integration is what helps."
+    },
+    "host_bond_missing": {
+      "title": "This Home Assistant has no usable bond to the Truma panel",
+      "description": "The connection to the panel comes up and every message is refused, because Home Assistant holds **no bond it can use** on the Bluetooth adapter this session went through. The panel itself is almost certainly fine — the missing half of the pairing is on this side.\n\nThat happens after Home Assistant is reinstalled or restored from a backup, after its Bluetooth data is wiped, or when the adapter that held the bond is replaced.\n\n**If this Home Assistant has more than one Bluetooth adapter**, check that the one holding the bond is enabled: this card is raised from the adapter in use, and a bond stored on another, disabled adapter cannot be seen from here.\n\nTo pair again:\n\n1. On the panel, remove this Home Assistant from its Bluetooth device list — or clear the list (it holds only about four devices).\n2. Put the panel into add-device mode.\n3. Open the entry's **⋮** menu and choose **Reconfigure**. Tick **Forget this host's existing bond and retry**, then submit once. A fresh pairing on this panel takes a few seconds once it is in add-device mode.\n\nThis card clears itself as soon as a session carries data again."
     }
   },
   "entity": {
@@ -54,9 +101,6 @@
       },
       "error": {
         "name": "Fault"
-      },
-      "gas": {
-        "name": "Gas"
       },
       "heating_active": {
         "name": "Heating"
@@ -209,6 +253,9 @@
       },
       "faster_water_heating": {
         "name": "Faster water heating"
+      },
+      "gas": {
+        "name": "Gas"
       },
       "panel_screensaver": {
         "name": "Screensaver"

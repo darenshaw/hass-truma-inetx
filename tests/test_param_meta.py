@@ -60,6 +60,8 @@ class _Coord:
 
     hass = types.SimpleNamespace(loop=types.SimpleNamespace(time=lambda: 0.0))
     unique_id = "Truma iNetX-FFB4D1"
+    # The device lookup is scoped to the entry that owns it.
+    config_entry = types.SimpleNamespace(entry_id="entry-1")
 
     _client = None
 
@@ -177,6 +179,109 @@ def test_a_value_this_vehicle_cannot_produce_is_marked() -> None:
     meta = coord._bus.device(HEATER).meta("EnergySrc", "DieselLevel")
     assert meta["enum"] == {"0": "Off", "1": "On"}, meta
     assert meta["enum_unavailable"] == ["1"], meta
+
+
+def test_a_restriction_the_panel_lifts_is_lifted_here_too() -> None:
+    """Issue #34: the panel stops marking a value, and nothing here notices.
+
+    Measured on a Combi 6 E + FreshJet over an iNet X Pro (#34). The owner cuts
+    shore power every night; the panel re-publishes ``RoomClimate.Mode`` with
+    automatic and cooling marked unavailable within 3.5-9.5 s of the cut, and
+    marks them available again about a second after power returns.
+
+    The integration took the restriction in under a minute and then kept it for
+    **4 h 31 min** on 19 September, and five minutes in a deliberate
+    reproduce-on-demand run on b25 -- so ``climate`` kept offering only
+    off/heat/fan_only and Home Assistant refused ``set_hvac_mode cool`` with
+    ``not_valid_hvac_mode``. Reloading the config entry fixed it; nothing else
+    did.
+
+    The description is merged rather than replaced, which is right -- a bare
+    value update must not erase a discovery answer. But an *empty*
+    ``enum_unavailable`` is the panel saying there is no restriction left, not
+    a frame that says less, and merging kept the old one.
+    """
+    coord = _Coord()
+    restricted = {
+        "pn": "DescribedState",
+        "v": 3,
+        "enum": [
+            {"n": "Off", "a": True, "v": 0},
+            {"n": "Low", "a": False, "v": 1},
+            {"n": "High", "a": True, "v": 2},
+        ],
+    }
+    _feed(coord, TC.MBP_PARAM_DISC_RESP, _discovery([restricted]))
+    device = coord._bus.device(HEATER)
+    assert device.meta("System", "DescribedState")["enum_unavailable"] == ["1"]
+    assert device.allowed_values("System", "DescribedState") == [0, 2]
+
+    lifted = json.loads(json.dumps(restricted))
+    for element in lifted["enum"]:
+        element["a"] = True
+
+    # The lifting frame must register as a *change to the description*. That
+    # gates exactly one thing: the debug line in ``session.learn_param``. It is
+    # not what refreshes the entities -- ``session.handle_frame`` returns True
+    # for every discovery response, whatever the description did -- so this pins
+    # the signal, not the refresh. An earlier version of this test asserted
+    # ``coord.updates == 2`` for that purpose, and it passed against *unpatched*
+    # main: the count comes from the frame being a discovery response, so it
+    # proved nothing about the fix.
+    assert coord._bus.learn_param("System", "DescribedState", lifted, HEATER) is True
+
+    # And the frame path applies it too -- the same payload arriving as a
+    # discovery response, which is how the panel actually delivers it. This
+    # second call is a no-op for the description (it is already applied) and
+    # exists so the test covers the wire path, not only the function.
+    _feed(coord, TC.MBP_PARAM_DISC_RESP, _discovery([lifted]))
+
+    meta = device.meta("System", "DescribedState")
+    assert meta["enum_unavailable"] == [], meta
+    assert device.allowed_values("System", "DescribedState") == [0, 1, 2]
+
+
+def test_a_name_only_enum_says_nothing_about_availability() -> None:
+    """The mirror of #34: values named, no ``a`` flag on any element.
+
+    ``element.get("a", True)`` reads an absent flag as *available*, so a frame
+    shaped like this carries no availability information at all. Before #34 that
+    was a harmless no-op -- the key was only written when a restriction existed
+    -- and writing it unconditionally would let this frame *erase* a standing
+    restriction. That is the dangerous direction: it offers a mode the panel
+    said this vehicle cannot produce, and the user finds out by having the write
+    refused or ignored.
+
+    No enum has ever been captured off a wire in this repo to settle which shape
+    the panel really sends, so absence is treated as silence: the names are
+    learned, the availability is left alone.
+    """
+    coord = _Coord()
+    restricted = {
+        "pn": "DescribedState",
+        "v": 3,
+        "enum": [
+            {"n": "Off", "a": True, "v": 0},
+            {"n": "Low", "a": False, "v": 1},
+            {"n": "High", "a": True, "v": 2},
+        ],
+    }
+    _feed(coord, TC.MBP_PARAM_DISC_RESP, _discovery([restricted]))
+    device = coord._bus.device(HEATER)
+    assert device.meta("System", "DescribedState")["enum_unavailable"] == ["1"]
+    assert device.allowed_values("System", "DescribedState") == [0, 2]
+
+    name_only = {
+        "pn": "DescribedState",
+        "v": 3,
+        "enum": [{"n": "Off", "v": 0}, {"n": "Low", "v": 1}, {"n": "High", "v": 2}],
+    }
+    _feed(coord, TC.MBP_PARAM_DISC_RESP, _discovery([name_only]))
+
+    meta = device.meta("System", "DescribedState")
+    assert meta["enum"] == {"0": "Off", "1": "Low", "2": "High"}, meta
+    assert meta["enum_unavailable"] == ["1"], meta
+    assert device.allowed_values("System", "DescribedState") == [0, 2]
 
 
 def test_a_later_frame_that_says_less_erases_nothing() -> None:

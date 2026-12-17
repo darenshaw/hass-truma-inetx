@@ -9,6 +9,7 @@ sent it. Reconnects with backoff on drop.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 
 from bleak_retry_connector import BleakClientWithServiceCache
@@ -27,6 +28,9 @@ from .bt import (
     ADDR_IDENTITY,
     address_kind,
     async_panel_advertising,
+    async_panel_heard_recently,
+    async_panel_heard_unnamed,
+    async_watch_adverts,
     async_resolve_device,
     async_wait_until_heard,
 )
@@ -35,6 +39,21 @@ from .const import (
     DOMAIN,
     ISSUE_NO_PROXY_ROUTE_LEGACY,
     ISSUE_NO_ROUTE,
+    ISSUE_HOST_BOND_MISSING,
+    ISSUE_PANEL_REFUSING,
+    REFUSED_SESSIONS_BEFORE_ISSUE,
+    ISSUE_PANEL_SILENT,
+    ISSUE_SCANNER_PASSIVE,
+    HOST_DEAF_MISSES_BEFORE_ISSUE,
+    HOST_DEAF_QUIET_SECONDS,
+    ISSUE_HOST_DEAF,
+    ISSUE_PROXY_QUIET,
+    PROXY_QUIET_MISSES_BEFORE_ISSUE,
+    PROXY_QUIET_SECONDS,
+    quiet_proxy_scanners,
+    scanners_that_never_scan_active,
+    SILENT_BACKOFF,
+    SILENT_SESSIONS_BEFORE_ISSUE,
     LOGGER,
     MANUFACTURER,
     MODEL,
@@ -56,16 +75,6 @@ type TrumaConfigEntry = ConfigEntry[TrumaCoordinator]
 # address is the panel's own Bluetooth side and is already named in
 # DEVICE_SEED for the same reason.
 _KNOWN_NAMES = {DEV_BLE_MGMT: "Bluetooth management"}
-
-# Whether this Home Assistant hangs a device off its hub by the hub's registry
-# id rather than by its identifiers.
-#
-# ``via_device`` is deprecated as of 2026.8 and stops working in 2027.8;
-# ``via_device_id`` replaced it. Asked of the type rather than of the version
-# number, because the question is exactly "does this DeviceInfo take that
-# key" -- and an older one does not merely ignore it, it rejects the device
-# info whole and leaves the vehicle with no devices at all.
-_VIA_DEVICE_ID = "via_device_id" in DeviceInfo.__annotations__
 
 # Reconnect backoff. Start quick (a healthy link that just dropped should come
 # back fast) and grow exponentially to a cap when the panel stays unreachable,
@@ -115,6 +124,18 @@ _POLL_MAX_DWELL = 40  # seconds
 # A write in poll mode has to wait for a whole connect plus startup handshake
 # (~20 s measured), so allow generously more than that before giving up.
 _WRITE_CONNECT_TIMEOUT = 75  # seconds
+# How long a write may take to show up in what the device publishes. A write
+# is only *applied* when the owning device republishes the value; the 0xF001
+# DataAck is a transport ack with no transfer identity and is returned for any
+# well-formed frame, including ones whose payload the panel holds back.
+#
+# The wait is not a verdict, only how long to look before saying "not published
+# yet". Measured on the van: a healthy republish arrives in 0.25-0.30 s, while a
+# deferred write turns up in 9.4 s, 3.5, 4.9, 9.7 or ~13 minutes -- so no
+# timeout can decide whether a write landed, and one long enough to try would
+# hold a service call for minutes. 5 s is ~17x the healthy case: enough to keep
+# the report honest, short enough not to stall the caller.
+_WRITE_CONFIRM_TIMEOUT = 5.0  # seconds
 # How long a stop waits for the session task to end before cancelling it. The
 # loop's own waits all watch the stop event, so this is only ever spent on a
 # task parked inside a connect attempt -- and it is spent by Home Assistant
@@ -205,10 +226,32 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         # which address kind is right, so only failures before that flip the
         # memory.
         self._session_ok = False
+        # Wall-clock stamp of the last session that reached "connected and
+        # subscribed". The reconfigure flow reads this (and `session_live`) to
+        # refuse re-pairing a bond that is demonstrably working -- measured on
+        # the van 2026-10-25: one Reconfigure over a healthy bond cost ~30 s of
+        # outage and asked the panel for nothing at all.
+        self.last_session_ok_at: float | None = None
         # Consecutive resolves that found the panel advertising with nothing
         # able to connect to it. Debounces the repair issue (see
         # _async_note_no_route).
         self._no_route_misses = 0
+        # When *anything* was last heard on this host, and how many connect
+        # rounds have agreed that nothing is. Together they separate a panel
+        # that is switched off from a radio that has stopped (see
+        # _async_note_host_deaf).
+        self._last_any_advert: float | None = None
+        self._host_deaf_misses = 0
+        # Same shape for the narrower fault: a proxy that has stopped
+        # delivering advertisements while the rest of the host is fine.
+        self._proxy_quiet_misses = 0
+        self._unsub_adverts = None
+        self._refused_sessions = 0
+        self._silent_sessions = 0
+        # The host-side bond card fires once and stays until a session carries
+        # data again: re-raising it on every failing session would rewrite the
+        # issue every ~90 s for as long as the user takes to read it.
+        self._host_bond_raised = False
         self._store: Store = Store(hass, _STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}")
         # Everything the store holds: the app identity plus our own
         # bookkeeping. Kept whole so a save never drops a key it did not know.
@@ -222,6 +265,11 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         self._wake_event = asyncio.Event()
         self._connected_event = asyncio.Event()
         self._writes_pending = 0
+        # Writes the device has acknowledged without publishing yet. Counted
+        # rather than raised: measured 2026-11-29 the panel defers them for
+        # minutes and applies every one, so this is a number to report, not a
+        # fault to fail on.
+        self._writes_unconfirmed = 0
 
     async def _async_update_data(self) -> Bus:
         """Return the shared bus (updated by BLE notifications)."""
@@ -247,12 +295,37 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         if not async_panel_advertising(self.hass, self.unique_id):
             # We cannot hear the panel at all -- off, asleep or out of range.
             # That is a different fault with different advice, so stay quiet
-            # and do not let it count towards the warning either.
+            # and do not let it count towards this warning either. The one thing
+            # worth asking here is whether *anything* is being heard.
+            self._async_note_host_deaf()
             return
         self._no_route_misses += 1
         if self._no_route_misses != NO_ROUTE_MISSES_BEFORE_WARNING:
             # Fires exactly once on the way up, so repeated failures do not
             # re-create the issue and re-notify every reconnect attempt.
+            return
+        # Heard but nameless, on a host that will never ask for a scan response:
+        # "reload Bluetooth" cannot help there, and the honest answer names the
+        # scanning mode instead. Measured chain (2026-10-18/19, KB brief): the
+        # controller refused `LE Set Scan Parameters` (0x2013, EPROTO), habluetooth
+        # fell back to passive, and no name ever arrived.
+        passive = scanners_that_never_scan_active(self.hass)
+        if passive and async_panel_heard_unnamed(self.hass, self.unique_id):
+            LOGGER.warning(
+                "Truma %s is heard but carries no name, and %s only ever scans "
+                "passively -- a scan response is the only place the name travels",
+                self.unique_id,
+                ", ".join(passive),
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                ISSUE_SCANNER_PASSIVE,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_SCANNER_PASSIVE,
+                translation_placeholders={"scanners": ", ".join(passive)},
+            )
             return
         LOGGER.warning(
             "Truma %s is advertising but nothing Home Assistant can reach it "
@@ -272,17 +345,254 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
             ),
         )
 
+    async def _async_note_session_refused(self) -> None:
+        """Ask which side holds the bond, then let the note decide.
+
+        The D-Bus question is bounded: a repair card must never be the reason a
+        session loop stalls, and an unanswered question is ``None``, which keeps
+        the refusal card (unknown is not absent).
+
+        ``pairing`` is imported here rather than at module scope because it pulls
+        in ``dbus_fast``, and this module is loaded by the test stage that
+        deliberately runs with *no* third-party library installed (see the
+        ``needs_library`` list in ``.github/workflows/validate.yml``). Asked only
+        on the failure path, so the deferred import costs nothing.
+        """
+        from .pairing import async_host_bond_state
+
+        try:
+            async with asyncio.timeout(10):
+                host_bond = await async_host_bond_state(self.unique_id, self.address)
+        except Exception:  # noqa: BLE001 - a hint is optional; never fail here
+            host_bond = None
+        self._note_session_refused(host_bond=host_bond)
+
+    def _note_session_refused(self, host_bond: bool | None = None) -> None:
+        """Count a session the panel refused while it was plainly on air.
+
+        Measured on the van 2026-10-25, and reproduced on demand by clearing the
+        panel's own device list: the panel advertises normally, the resolver
+        finds it, a link comes up unencrypted, and every connect dies. bluetoothd
+        says why -- ``Connection Rejected Due to Security Reasons`` (HCI 0x0E) --
+        but that never reaches Home Assistant: what arrives is
+        ``Failed to connect after 3 attempt(s): TimeoutError``, which is
+        indistinguishable from a flaky radio unless it is combined with what we
+        know locally: the panel is advertising, and we hold a bond for it.
+
+        Careful about the panel being *heard*: a panel that is off, asleep or out
+        of range produces the same timeout, and telling that user to fix a bond
+        would be wrong. So silence resets the count instead of adding to it.
+
+        And "heard" means **heard now**, not "in the cache" — measured on the van
+        2026-10-26: with the ESP proxy's advertisement stream stalled and no
+        other scanner listening, three connect timeouts raised this card saying
+        "every connection is refused" while bluetoothd logged *zero* refusals.
+        The panel was merely unreachable through a broken transport, and the
+        remedy on the card — clear the panel's list, then re-pair — would have
+        destroyed a working bond over a proxy fault. Two host-side conditions
+        therefore disqualify a timeout from being a refusal: nothing recent was
+        heard (a stale cache entry is not an advert), or a proxy scanner is
+        quiet, which is ``proxy_quiet``'s fault to report, not the panel's.
+
+        ``host_bond`` is the *other* disqualifier, and the decisive one when it
+        is available: ``Device1.Paired == False`` means this host holds no bond
+        for the panel, so the missing key material is on **this** side and the
+        refusal card's "the panel has forgotten us" is simply untrue. Measured on
+        the van 2026-10-26 by forging both host-side record states: a
+        signature-only record and a record with its IRK removed each produced
+        HCI 0x0E refusals at the panel while the host was the damaged party.
+        ``True`` is deliberately not enough to change the message (a
+        signature-only record reports it), and ``None`` — bus unavailable, panel
+        not in BlueZ's object list — keeps the refusal card: unknown is not
+        absent.
+        """
+        if host_bond is False:
+            self._refused_sessions = 0
+            if self._host_bond_raised:
+                return
+            self._host_bond_raised = True
+            LOGGER.warning(
+                "Truma %s: this Home Assistant holds no bond for the panel, so "
+                "nothing can be encrypted. The panel is not at fault; pair this "
+                "host again (panel: clear its device list, then add-device mode)",
+                self.unique_id,
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                ISSUE_HOST_BOND_MISSING,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_HOST_BOND_MISSING,
+            )
+            return
+        if quiet_proxy_scanners(self.hass) or not async_panel_heard_recently(
+            self.hass, self.unique_id
+        ):
+            self._refused_sessions = 0
+            return
+        self._refused_sessions += 1
+        if self._refused_sessions != REFUSED_SESSIONS_BEFORE_ISSUE:
+            return
+        LOGGER.warning(
+            "Truma %s: the panel is advertising and this host holds a bond for it, "
+            "but every connection is refused. Either the panel has forgotten this "
+            "Home Assistant or this host's bond record is incomplete; one re-pair "
+            "on the host side repairs both",
+            self.unique_id,
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            ISSUE_PANEL_REFUSING,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_PANEL_REFUSING,
+        )
+
+    def _async_clear_refused(self) -> None:
+        """A session carried data: the panel is not refusing us."""
+        self._refused_sessions = 0
+        self._host_bond_raised = False
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_PANEL_REFUSING)
+        # ...and the host-side card is cleared the same way: a session that
+        # carries data proves a usable bond exists, whoever was wrong before.
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_HOST_BOND_MISSING)
+
+    def _note_session_silent(self) -> None:
+        """Count a session whose link carried nothing, and complain once.
+
+        Same shape as :meth:`_async_note_no_route`: raise at the threshold and
+        never again, so a panel left deaf overnight produces one card, not one
+        per retry.
+        """
+        self._silent_sessions += 1
+        if self._silent_sessions != SILENT_SESSIONS_BEFORE_ISSUE:
+            return
+        LOGGER.warning(
+            "Truma %s answered nothing on the bus across %s sessions; leaving it "
+            "alone for %s minutes. The panel's radio is fine, its bus is not -- "
+            "power-cycle the panel",
+            self.unique_id,
+            self._silent_sessions,
+            int(SILENT_BACKOFF // 60),
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            ISSUE_PANEL_SILENT,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_PANEL_SILENT,
+        )
+
+    def _async_clear_silent(self) -> None:
+        """The panel answered again: forget the deaf streak and drop the issue."""
+        self._silent_sessions = 0
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_PANEL_SILENT)
+
+
     def _async_clear_no_route(self) -> None:
         """Reset the miss counter and drop the issue if it was raised."""
         self._no_route_misses = 0
         ir.async_delete_issue(self.hass, DOMAIN, ISSUE_NO_ROUTE)
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_SCANNER_PASSIVE)
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_HOST_DEAF)
+        self._host_deaf_misses = 0
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_PROXY_QUIET)
+        self._proxy_quiet_misses = 0
         # An issue this integration raised under the old id would otherwise
         # outlive the rename, showing the user a card with no text behind it.
         ir.async_delete_issue(self.hass, DOMAIN, ISSUE_NO_PROXY_ROUTE_LEGACY)
 
+    def _async_any_advert(self) -> None:
+        """Any advertisement, from any device: the host's radio still works."""
+        self._last_any_advert = time.monotonic()
+
+    @property
+    def advert_quiet_for(self) -> float | None:
+        """Seconds since anything at all was heard, or None if that is unknown.
+
+        ``None`` until the first advertisement arrives, and it stays None when
+        the watcher could not be registered. Unknown is answered with silence,
+        never with a card: an unanswerable question must not become an alarm.
+        """
+        if self._last_any_advert is None:
+            return None
+        return time.monotonic() - self._last_any_advert
+
+    def _async_note_host_deaf(self) -> None:
+        """Complain when this host has stopped hearing Bluetooth altogether.
+
+        Called when the panel is not being heard, which is the state where
+        nothing else can tell the two causes apart.
+        """
+        # A stalled proxy first: it is the narrower fault, and the only one of
+        # the two whose cure is not "reload Bluetooth". Measured 2026-10-26 --
+        # the proxy answered its API and carried other links while delivering
+        # no advertisements at all, and only reloading its ESPHome entry
+        # brought the stream back (KB: truma-transport-reliability.md 5b).
+        stalled = quiet_proxy_scanners(self.hass, PROXY_QUIET_SECONDS)
+        if stalled:
+            self._proxy_quiet_misses += 1
+            if self._proxy_quiet_misses == PROXY_QUIET_MISSES_BEFORE_ISSUE:
+                LOGGER.warning(
+                    "Truma %s: the Bluetooth proxy %s has delivered no "
+                    "advertisements for over %s minutes -- reload that proxy's "
+                    "ESPHome entry",
+                    self.unique_id,
+                    ", ".join(stalled),
+                    int(PROXY_QUIET_SECONDS // 60),
+                )
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    ISSUE_PROXY_QUIET,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key=ISSUE_PROXY_QUIET,
+                    translation_placeholders={"proxies": ", ".join(stalled)},
+                )
+            return
+        self._proxy_quiet_misses = 0
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_PROXY_QUIET)
+        quiet = self.advert_quiet_for
+        if quiet is not None and quiet < HOST_DEAF_QUIET_SECONDS:
+            # Other devices are still arriving, so the radio works and the panel
+            # is off, asleep or out of range -- the user's own business, and the
+            # advice would be theirs too. Say nothing.
+            self._host_deaf_misses = 0
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_HOST_DEAF)
+            return
+        if quiet is None:
+            # Never heard anything since this entry started, so there is no
+            # baseline to call silence against. Stay quiet.
+            return
+        self._host_deaf_misses += 1
+        if self._host_deaf_misses != HOST_DEAF_MISSES_BEFORE_ISSUE:
+            return
+        LOGGER.warning(
+            "Truma %s: nothing at all has been heard from any Bluetooth device "
+            "for %s minutes -- this host's radio, not the panel",
+            self.unique_id,
+            int(quiet // 60),
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            ISSUE_HOST_DEAF,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_HOST_DEAF,
+            translation_placeholders={"minutes": str(int(quiet // 60))},
+        )
+
     async def async_start(self) -> None:
         """Load identity and launch the background BLE session."""
         await self._load_stored_state()
+        # Watch for advertisements of *any* device: the only signal that can tell
+        # a host that stopped hearing Bluetooth from a panel that is switched off.
+        self._unsub_adverts = async_watch_adverts(self.hass, self._async_any_advert)
         # Kept so async_stop can end the session itself. Home Assistant
         # cancels an entry's background tasks on unload, but only *after*
         # async_unload_entry has returned -- which is too late to be the thing
@@ -310,6 +620,11 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         """
         self._stop = True
         self._stop_event.set()
+        if self._unsub_adverts is not None:
+            # Drop the advertisement watcher with the entry: it is a callback
+            # into a coordinator that is going away.
+            self._unsub_adverts()
+            self._unsub_adverts = None
         await self._stop_session_task()
         await self._disconnect_client()
         await self._release_initial_client()
@@ -454,11 +769,22 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         delay = _RECONNECT_DELAY_BASE
         while not self._stop:
             connected = False
+            silent = False
             try:
                 connected = await self._connect_and_run()
+            except session.BusSilent as exc:
+                # The link came up and every device stayed silent. Retrying is
+                # not free here: on this hardware each reconnect makes the deaf
+                # state worse (measured 2026-10-25), so count it, say so once,
+                # and leave the panel alone for a while.
+                LOGGER.debug("Truma session ended: %s", exc)
+                self._note_attempt_failed()
+                self._note_session_silent()
+                silent = True
             except Exception as exc:  # noqa: BLE001
                 LOGGER.debug("Truma session ended: %s", exc)
                 self._note_attempt_failed()
+                await self._async_note_session_refused()
             finally:
                 # Always tear the client down before the next attempt so a
                 # half-open link never lingers holding a connection slot (the
@@ -491,6 +817,10 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
                 # A real connection means our address set is healthy; forget any
                 # past failures so a later reconnect starts from a clean slate.
                 self._avoid.clear()
+            elif silent:
+                # Deliberately long: a deaf bus is a panel-side condition, and
+                # dialling it every 45 s neither clears nor diagnoses it.
+                delay = SILENT_BACKOFF
             LOGGER.debug("Truma %s reconnecting in %ss", self.unique_id, delay)
             await self._wait_before_retry(delay)
             if not connected:
@@ -664,6 +994,16 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         return self._address_kind
 
     @property
+    def session_live(self) -> bool:
+        """Whether the panel is answering this host right now.
+
+        Not "a link is open this instant": in poll mode the link is closed
+        between reads, so the same flag the connectivity sensor uses is the
+        honest one.
+        """
+        return bool(getattr(self._bus, "connected", False))
+
+    @property
     def session_transport(self) -> str | None:
         """Which transport carried the last session that came up, if any.
 
@@ -747,21 +1087,13 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
             model=device.name,
             serial_number=device.serial,
         )
-        # Hung off the panel, by whichever of the two names for that this
-        # Home Assistant takes.
-        #
-        # ``via_device`` names the hub by its identifiers and is deprecated as
-        # of 2026.8 -- it stops working in 2027.8. ``via_device_id`` names it
-        # by the registry's own id for it, which is why the panel is
-        # registered before any platform is forwarded (see __init__.py): the
-        # id does not exist until it is. Both are kept because this runs on
-        # whatever Home Assistant the vehicle has, and the older one does not
-        # know the new key at all -- it would reject the whole device info and
-        # leave the vehicle with no devices rather than with a flat list.
-        if _VIA_DEVICE_ID and self.hub_device_id is not None:
+        # Hung off the panel by the device registry's own id for it, which is
+        # why the panel is registered before any platform is forwarded (see
+        # __init__.py): the id does not exist until it is. Before setup has
+        # it there is nothing to hang off, and the device stands alone rather
+        # than pointing somewhere wrong.
+        if self.hub_device_id is not None:
             info["via_device_id"] = self.hub_device_id
-        else:
-            info["via_device"] = (DOMAIN, self.unique_id)
         return info
 
     def device_is_named(self, addr: int) -> bool:
@@ -828,8 +1160,13 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         for addr in list(self._bus.devices):
             if not self.device_is_named(addr):
                 continue
-            entry = registry.async_get_device(
-                identifiers={(DOMAIN, f"{self.unique_id}_{addr:04X}")}
+            identifier = (DOMAIN, f"{self.unique_id}_{addr:04X}")
+            # ``async_get_device_by_identifier`` takes the config entry as
+            # well, which is the scope this lookup always wanted: the
+            # identifier is built from this entry's own unique_id, and an
+            # identifier is no longer unique across config entries.
+            entry = registry.async_get_device_by_identifier(
+                identifier, self.config_entry.entry_id
             )
             if entry is None:
                 continue
@@ -862,6 +1199,11 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         # device_is_named).
         self._bus.discovered = True
         self._session_ok = True
+        # A session that got this far was not refused, whatever came before --
+        # and if the card was raised, the panel is answering again, so drop it.
+        self._async_clear_refused()
+        # Devices answered: the bus is not deaf, whatever it did last time.
+        self._async_clear_silent()
         self._session_transport = client.transport
         if self._last_kind is not None:
             # The panel answered, encrypted and subscribed on this address, so
@@ -877,6 +1219,7 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
         self._bus.assigned_addr = client.assigned_addr
         self.async_set_updated_data(self._bus)
         self.async_sync_device_names()
+        self.last_session_ok_at = time.time()
         LOGGER.info("Truma %s connected and subscribed", self.unique_id)
         self._connected_event.set()
 
@@ -1021,6 +1364,16 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
             raise HomeAssistantError("Truma panel is not connected")
         return client
 
+    @property
+    def writes_unconfirmed(self) -> int:
+        """Writes the panel acknowledged and has not published yet.
+
+        Not an error count. Measured on the van 2026-11-29, the panel applies
+        such writes seconds to ~13 min later, so this is "the panel is holding N
+        writes" -- the number a report needs instead of a story.
+        """
+        return self._writes_unconfirmed
+
     async def async_write(
         self, addr: int, topic: str, param: str, value: int
     ) -> None:
@@ -1057,5 +1410,57 @@ class TrumaCoordinator(DataUpdateCoordinator[Bus]):
                 raise HomeAssistantError(
                     f"Truma did not acknowledge write {topic}.{param}={value}"
                 )
+
+            if not await self._write_landed(addr, topic, param, value):
+                # A write the panel has not published *yet*. Measured on the van
+                # 2026-11-29, every such write was applied later -- 9.4 s, 3.5,
+                # 4.9, 9.7 and ~13 minutes -- and always on a session that
+                # was healthy throughout. So: report it, count it, and leave the
+                # session alone. Raising here (0.10.0b3) turned those delayed
+                # successes into failures and cost a reconnect each time.
+                current = self._bus.device(addr).get(topic, param)
+                self._writes_unconfirmed += 1
+                LOGGER.warning(
+                    "Truma: %s.%s=%s is not published yet (it still reads %s "
+                    "after %.0fs). The panel is holding the write: measured on "
+                    "this van it applies such writes seconds to ~13 min later, so "
+                    "the value will follow; nothing is lost and the session is "
+                    "not at fault",
+                    topic, param, value, current, _WRITE_CONFIRM_TIMEOUT,
+                )
         finally:
             self._writes_pending -= 1
+
+    async def _write_landed(
+        self, addr: int, topic: str, param: str, value: int
+    ) -> bool:
+        """Whether the device that owns the parameter published the new value.
+
+        The transport's ``0xF001`` DataAck is not evidence: it carries no
+        transfer identity and the panel returns it for every well-formed frame,
+        including ones whose payload it holds back (measured on the van
+        2026-11-28 -- ``AirHeating.TgtTemp`` written to 50 and 60 and
+        ``AirHeating.Mode`` twice, every frame answered, nothing changed --
+        and measured again on 2026-11-29 as *deferred*, not dropped: those
+        values were on the bus minutes later). The
+        owning device republishing the value is the only proof a write was
+        applied, and it is already how the entity moves: there is no optimistic
+        state to fall back on.
+
+        Two cases are taken as sent without waiting. A parameter nothing
+        publishes is a one-shot command (``ErrorReset.Req``, a search, a timer
+        blob) whose effect is read elsewhere on the bus, so there is nothing to
+        compare against. A value that is already the published one owes no
+        republish -- a device will not repeat an unchanged value.
+        """
+        device = self._bus.device(addr)
+        current = device.get(topic, param)
+        if current is None or current == value:
+            return True
+
+        deadline = asyncio.get_running_loop().time() + _WRITE_CONFIRM_TIMEOUT
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.1)
+            if self._bus.device(addr).get(topic, param) == value:
+                return True
+        return False

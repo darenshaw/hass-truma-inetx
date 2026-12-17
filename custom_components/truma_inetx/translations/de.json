@@ -15,19 +15,38 @@
       "confirm": {
         "description": "Möchtest du das Truma-Bedienteil {name} hinzufügen?"
       },
+      "pair_unreachable": {
+        "title": "Pair with the Truma panel",
+        "description": "Es wurde kein Kopplungsversuch unternommen."
+      },
       "pair": {
         "title": "Mit dem Truma-Bedienteil koppeln",
-        "description": "Versetze das Bedienteil {name} in den Modus zum Hinzufügen eines Geräts (in der Truma-InetX-App oder am Bedienteil selbst) und wähle anschließend einmal **Absenden**. Das Koppeln kann bis zu einer Minute dauern.\n\n**Falls das Koppeln fehlschlägt, arbeite Folgendes der Reihe nach ab:**\n\n1. **Leere die gespeicherte Bluetooth-Geräteliste des Bedienteils.** Sie fasst nur etwa vier Geräte und lehnt neue Kopplungen danach stillschweigend ab. Versetze das Bedienteil wieder in den Modus zum Hinzufügen eines Geräts und versuche es erneut.\n2. **Hat das Leeren der Liste nicht geholfen, schalte das Bedienteil aus und wieder ein und beginne von vorn** -- ausschalten, einschalten, erneut in den Modus zum Hinzufügen eines Geräts versetzen und diesen Schritt wiederholen. Das Aus- und Einschalten beendet hängende Verbindungen, die einen Verbindungsplatz belegen, und lässt das Bedienteil eine frische Bluetooth-Adresse senden, die sich problemlos koppeln lässt. Damit lösen sich die meisten hartnäckigen Fälle.\n\nVersetze das Bedienteil vor jedem Versuch erneut in den Modus zum Hinzufügen eines Geräts: Es nimmt eine Kopplung nur an, während sein Kopplungsbildschirm angezeigt wird."
+        "description": "Versetze das Bedienteil {name} in den Modus zum Hinzufügen eines Geräts (in der Truma-InetX-App oder am Bedienteil selbst) und wähle anschließend einmal **Absenden**. Das Koppeln kann bis zu einer Minute dauern.\n\n**Falls das Koppeln fehlschlägt, arbeite Folgendes der Reihe nach ab:**\n\n1. **Leere die gespeicherte Bluetooth-Geräteliste des Bedienteils.** Sie fasst nur etwa vier Geräte und lehnt neue Kopplungen danach stillschweigend ab. Versetze das Bedienteil wieder in den Modus zum Hinzufügen eines Geräts und versuche es erneut.\n2. **Hat das Leeren der Liste nicht geholfen, schalte das Bedienteil aus und wieder ein und beginne von vorn** -- ausschalten, einschalten, erneut in den Modus zum Hinzufügen eines Geräts versetzen und diesen Schritt wiederholen. Das Aus- und Einschalten beendet hängende Verbindungen, die einen Verbindungsplatz belegen, und lässt das Bedienteil eine frische Bluetooth-Adresse senden, die sich problemlos koppeln lässt. Damit lösen sich die meisten hartnäckigen Fälle.\n\nVersetze das Bedienteil vor jedem Versuch erneut in den Modus zum Hinzufügen eines Geräts: Es nimmt eine Kopplung nur an, während sein Kopplungsbildschirm angezeigt wird.",
+        "data": {
+          "forget_bond": "Bestehende Kopplung dieses Hosts verwerfen und erneut versuchen"
+        },
+        "data_description": {
+          "forget_bond": "Nur ankreuzen, wenn das Aktivieren des Bedienteils nicht geholfen hat. Ein Bedienteil, das sich nicht im Modus zum Hinzufügen eines Geräts befindet, lehnt einen Kopplungsversuch genauso ab wie eines, das diesen Home Assistant vergessen hat – eine bestehende Kopplung allein aufgrund dieser Beobachtung zu löschen kann eine funktionierende zerstören. Mit diesem Haken wird die Kopplung auf diesem Host verworfen und von Grund auf neu gekoppelt."
+        }
+      },
+      "unnamed": {
+        "title": "Truma-Panel gesehen, aber ohne Namen",
+        "description": "Ein Truma-Panel sendet unter **{address}** — es ist also in Reichweite und wird gehört —, aber sein Name kommt nicht an, und der Name ist das, worauf ein Truma-Eintrag geschlüsselt wird.\n\nDer Name steht in einer *Scan Response*, und nur ein **aktiver** Scan fordert diese an. Ein Scanner, der rein passiv lauscht, bekommt sie daher nie zu sehen. Mit dem Panel ist alles in Ordnung.\n\nScanner hier:\n\n> {scanners}\n\n**Lösung:** aktives Scannen am betreffenden Adapter einschalten oder — bei einem ESP32-Proxy — `bluetooth_proxy: active: true` setzen (die offizielle Bluetooth-Proxy-Firmware macht das bereits). Danach erscheint das Panel wieder mit seinem Namen und lässt sich hinzufügen."
       }
     },
     "error": {
-      "pairing_failed": "Die Kopplung mit dem Bedienteil ist fehlgeschlagen. Versetze es wieder in den Modus zum Hinzufügen eines Geräts und versuche es erneut. Schlägt das fehl, leere seine gespeicherte Bluetooth-Geräteliste (sie fasst nur etwa vier Geräte); hilft auch das nicht, schalte das Bedienteil aus und wieder ein, versetze es erneut in den Modus zum Hinzufügen eines Geräts und beginne von vorn."
+      "no_scanner": "Es wurde nichts unternommen: In diesem Home Assistant ist kein Bluetooth-Adapter und kein Proxy aktiviert, der eine Verbindung aufbauen könnte — das Bedienteil ist von hier aus gar nicht erreichbar. Bei einem Bluetooth-Proxy sind ZWEI Einträge nötig, und beide müssen aktiviert sein: die ESPHome-Integration (Einstellungen → Geräte & Dienste → ESPHome), die die Verbindung zum Proxy öffnet, und das Bluetooth-Proxy-Gerät, das ESPHome registriert (Einstellungen → Geräte & Dienste → Bluetooth). Wird nur der Bluetooth-Eintrag aktiviert, bleibt er an, aber stumm — und genau das bedeutet diese Meldung. Wird nur der ESPHome-Eintrag aktiviert, gibt es keinen Proxy zum Registrieren. Bei einem lokalen Adapter stattdessen diesen unter Einstellungen → Geräte & Dienste → Bluetooth aktivieren. Danach erneut bestätigen. Das Bedienteil trifft hier keine Schuld — lass seine gespeicherte Bluetooth-Geräteliste in Ruhe.",
+      "panel_not_heard": "Es wurde nichts unternommen: Ein Bluetooth-Adapter ist vorhanden, aber nichts hat das Bedienteil in der letzten Zeit gehört. Prüfe, ob das Bedienteil eingeschaltet und in Reichweite des Adapters bzw. Proxys ist, und bestätige erneut. Lass die gespeicherte Bluetooth-Geräteliste des Bedienteils in Ruhe — das ist nicht der Zustand, bei dem Leeren hilft.",
+      "pairing_failed": "Die Kopplung mit dem Bedienteil ist fehlgeschlagen. Versetze es wieder in den Modus zum Hinzufügen eines Geräts und versuche es erneut. Schlägt das fehl, leere seine gespeicherte Bluetooth-Geräteliste (sie fasst nur etwa vier Geräte); hilft auch das nicht, schalte das Bedienteil aus und wieder ein, versetze es erneut in den Modus zum Hinzufügen eines Geräts und beginne von vorn.",
+      "pairing_failed_no_bond": "Die Kopplung ist fehlgeschlagen, und dieser Home Assistant hatte vor dem Versuch **keine Kopplung** mit dem Bedienteil — das Bedienteil speichert also entweder noch einen Eintrag für einen Host, der seinen Schlüssel nicht mehr hat, oder es nimmt keine neuen Kopplungen an. Am Bedienteil: diesen Home Assistant aus der Bluetooth-Geräteliste entfernen, die Liste leeren (sie fasst nur etwa vier Geräte), das Bedienteil in den Modus zum Hinzufügen eines Geräts versetzen und erneut versuchen. Hilft auch das nicht, das Bedienteil aus- und wieder einschalten und den Vorgang wiederholen.",
+      "bond_still_working": "Diese Home-Assistant-Instanz ist bereits funktionierend mit dem Bedienteil gekoppelt — sie spricht gerade jetzt mit ihm, deshalb wurde nichts unternommen und nichts verändert.\n\nEine neue Kopplung ist nur nötig, wenn das Bedienteil diese Instanz vergessen hat. Am Bedienteil: diese Home-Assistant-Instanz entfernen, die gespeicherte Geräteliste leeren und das Bedienteil in den Modus zum Hinzufügen eines Geräts versetzen. Setze dann unten den Haken bei **Bestehende Kopplung dieses Hosts verwerfen und erneut versuchen** und fahre fort."
     },
     "abort": {
       "no_devices_found": "Kein Truma iNet X Bedienteil gefunden. Stelle sicher, dass das Bedienteil eingeschaltet und in Bluetooth-Reichweite ist.",
       "already_configured": "Dieses Truma-Bedienteil ist bereits eingerichtet.",
       "awaiting_name": "Es wird darauf gewartet, dass das Truma-Bedienteil vor dem Koppeln seinen Namen sendet.",
-      "reconfigure_successful": "Das Truma-Bedienteil wurde erfolgreich neu gekoppelt."
+      "reconfigure_successful": "Das Truma-Bedienteil wurde erfolgreich neu gekoppelt.",
+      "card_in_progress": "Für dieses Bedienteil ist bereits ein Einrichtungsdialog offen. Verwende ihn, oder schließe ihn und lasse das Bedienteil erneut suchen."
     }
   },
   "exceptions": {
@@ -39,6 +58,34 @@
     "no_route": {
       "title": "Nichts kann das Truma-Bedienteil erreichen",
       "description": "Home Assistant empfängt die Bluetooth-Werbung des Truma-Bedienteils, aber keiner der vorhandenen Bluetooth-Adapter und -Proxys kann eine Verbindung zu ihm aufbauen.\n\nDas Bedienteil verwendet eine rotierende private Bluetooth-Adresse und antwortet nur auf einen Verbindungsversuch, der seine *aktuelle* Adresse auf die Luft bringt. Ob das geschieht, hängt vom Host ab:\n\n- Ein Linux-Kernel vor 6.19 erledigt das in Software, ein einfacher lokaler Adapter funktioniert also.\n- Ab 6.19 sendet der Kernel stattdessen die Identitätsadresse des Bedienteils, auf die das Bedienteil nicht antwortet. Ein lokaler Adapter funktioniert dann nur, wenn sein Controller LL Privacy unterstützt und BlueZ den Schlüssel des Bedienteils in die Resolving List eingetragen hat, was es für diese Art der Kopplung derzeit nicht tut. Eine Kernel-Korrektur ist upstream eingereicht und noch nicht übernommen.\n- Der Controller eines ESPHome-Bluetooth-Proxys erledigt das selbst, auf jedem Host.\n\nPrüfe, dass das Bedienteil in Reichweite dessen ist, was davon vorhanden ist, und dass nicht schon etwas anderes eine Verbindung zu ihm hält. Beachte, dass eine Kopplung an dem Adapter hängt, mit dem sie hergestellt wurde: Ist der Adapter oder Proxy, der das Bedienteil gekoppelt hat, nicht mehr da, muss das Bedienteil erneut gekoppelt werden.\n\nHome Assistant wählt selbst, über welchen Adapter oder Proxy verbunden wird; diese Integration bindet das Bedienteil nicht an einen bestimmten."
+    },
+    "panel_silent": {
+      "title": "Das Truma-Panel antwortet nicht mehr",
+      "description": "Home Assistant hat das Truma-Panel verbunden und die Verbindung steht, aber kein Gerät auf seinem internen Bus hat geantwortet. Das Funkmodul des Panels arbeitet — das Panel selbst nicht.\n\nDas ist kein Bluetooth-Problem auf deiner Seite, und Neuverbinden hilft nicht: auf dieser Hardware verschlechtert jeder Versuch den Zustand, deshalb pausiert die Integration.\n\n**Panel kurz vom Strom nehmen** (aus- und einschalten oder die Sicherung für ein paar Sekunden ziehen). Die Integration versucht es alle 30 Minuten erneut, und diese Meldung verschwindet von selbst, sobald das Panel wieder antwortet."
+    },
+    "panel_refusing": {
+      "title": "Das Truma-Panel verweigert die Verbindung",
+      "description": "Das Panel sendet Werbung und Home Assistant hat einen Bond dafür, aber jede Verbindung wird abgelehnt.\n\nEntweder kennt das Panel diesen Home Assistant nicht mehr — es verliert ein gekoppeltes Gerät, wenn seine Bluetooth-Software abstürzt (auf dem Display steht dann eventuell \"Bluetooth nicht verfügbar\") — oder die Aufzeichnung des Bonds auf dieser Seite ist unvollständig; das passiert nach einer Wiederherstellung oder einer nur halb abgeschlossenen Kopplung. Diese Meldung kann die beiden Fälle nicht unterscheiden: Home Assistant sieht, dass ein Bond existiert, aber nicht, ob noch jeder Schlüssel darin steht.\n\nSo behebst du es:\n\n1. Öffne das **⋮**-Menü des Eintrags, wähle **Neu konfigurieren** und setze den Haken bei **Bestehende Kopplung dieses Hosts verwerfen und erneut versuchen**.\n2. Versetze das Panel in den Kopplungsmodus (Add-Device) und bestätige einmal.\n3. Wenn das Panel danach weiter ablehnt, hat sich sein Bluetooth nicht erholt: Panel kurz vom Strom nehmen (zehn Sekunden aus, dann ein) und erneut versuchen.\n\nDas erneute Koppeln auf dieser Seite repariert beide Hälften. Steht auf dem Panel noch ein Eintrag für diesen Home Assistant in der Geräteliste, ist es unschädlich, ihn vorher zu entfernen — dann nimmt das Panel Schritt 2 eher beim ersten Bestätigen an."
+    },
+    "panel_unnamed": {
+      "title": "Truma-Panel gehört, aber ohne Namen",
+      "description": "Ein Truma-Panel sendet unter **{address}** und wird von Home Assistant gehört, aber sein Name kommt nicht an — und der Name ist das, worauf ein Truma-Eintrag geschlüsselt wird. Es kann daher keine Einrichtungs-Karte angeboten werden.\n\nDer Name steht in einer *Scan Response*, und nur ein **aktiver** Scan fordert diese an. Ein rein passiv lauschender Scanner bekommt sie nie zu sehen. Mit dem Panel ist alles in Ordnung.\n\nScanner hier:\n\n> {scanners}\n\n**Lösung:** aktives Scannen am betreffenden Adapter einschalten oder — bei einem ESP32-Proxy — `bluetooth_proxy: active: true` setzen (die offizielle Bluetooth-Proxy-Firmware macht das bereits). Dieser Eintrag verschwindet von selbst, sobald der Name des Panels gehört wird."
+    },
+    "scanner_passive": {
+      "title": "Der Bluetooth-Adapter fragt das Truma-Bedienteil nie nach seinem Namen",
+      "description": "Home Assistant hört das Truma-Bedienteil, aber nichts, was es sendet, trägt einen Namen — und auf den Namen ist dieser Eintrag geschlüsselt. Ein Name wird nur in einer *Scan-Antwort* übertragen, und dieser Host ist auf **passives** Scannen eingestellt, fragt also nie danach: {scanners}.\n\nAm Bedienteil ist nichts defekt, und ein Neuladen oder Neustarten ändert daran nichts — die Anfrage wird gar nicht erst gestellt.\n\n**1. Aktives Scannen einschalten.** Einstellungen → Geräte & Dienste → Bluetooth → **⋮** → *Konfigurieren* → Scanmodus **Aktiv**. Bei einem ESPHome-Bluetooth-Proxy stattdessen `bluetooth_proxy: active: true` in dessen YAML setzen (die offizielle Proxy-Firmware scannt bereits aktiv).\n\n**2. Oder über einen Proxy verbinden, der aktiv scannt** — er stellt die Scan-Antwort im Namen des Bedienteils.\n\nDiese Meldung verschwindet von selbst, sobald eine Scan-Antwort ankommt. Hintergrund: Ein Controller, der `LE Set Scan Parameters` (HCI-Opcode 0x2013) ablehnt, lässt den Bluetooth-Stack stillschweigend auf passives Scannen zurückfallen — das Bedienteil ist dann hörbar, aber namenlos, und der Fehler liegt im Funkteil des Hosts, nicht im Bedienteil."
+    },
+    "host_deaf": {
+      "title": "Home Assistant hört kein Bluetooth mehr",
+      "description": "Seit etwa {minutes} Minuten wurde auf diesem Host kein Bluetooth-Gerät mehr gehört — weder das Truma-Bedienteil noch irgendetwas anderes. Genau das macht daraus einen Fehler in der Maschine, auf der Home Assistant läuft, und nicht im Bedienteil: ein ausgeschaltetes, schlafendes oder außer Reichweite befindliches Bedienteil wird von selbst still, aber alles andere kommt weiterhin an.\n\n**1. Bluetooth-Integration neu laden.** Einstellungen → Geräte & Dienste → Bluetooth → **⋮** → *Neu laden*. Das dauert wenige Sekunden und berührt keine Kopplung.\n\n**2. Falls der Adapter ein USB-Dongle ist, ziehe ihn ab und stecke ihn wieder an** — ein Controller, der nicht mehr antwortet, wird meist durch seinen eigenen Neustart zurückgesetzt.\n\n**Hilft beides nicht, liegt es außerhalb dieser Integration.** Sie registriert einen Zuhörer für Werbepakete und bittet Home Assistant um die Verbindung; sie startet oder stoppt nie das Scannen, setzt keinen Adapter zurück und startet Bluetooth nicht neu. Ein Funkteil, das nach einer Ablehnung des Controllers nicht mehr antwortet (der Kernel protokolliert `Opcode 0x2013 failed`, das Host-Protokoll behält es), braucht den Host selbst — dort ist nachzusehen, und diese Meldung verschwindet von selbst, sobald wieder etwas gehört wird."
+    },
+    "proxy_quiet": {
+      "title": "Ein Bluetooth-Proxy scannt nicht mehr",
+      "description": "Der Bluetooth-Proxy {proxies} liefert seit mehreren Minuten keine Werbepakete mehr. Dem Proxy selbst geht es gut — er antwortet Home Assistant weiterhin und kann sich noch mit anderen Geräten verbinden —, aber nichts, was er hört, erreicht Home Assistant noch. Deshalb aktualisiert sich das Bedienteil nicht mehr und eine Kopplung kann gar nicht erst beginnen. Die übliche Ursache ist ein anderes Werkzeug, das an der ESPHome-API dieses Proxys hängt — das ESPHome-Dashboard, ein zweites Home Assistant oder ein Diagnoseskript: solange es den Werbepaket-Strom hält, bekommt Home Assistant keinen mehr, und an diesem Fahrzeug gemessen kommt er auch nicht zurück, wenn das Werkzeug verschwindet. Schließe so etwas und lade dann den ESPHome-Eintrag des Proxys neu: Einstellungen → Geräte & Dienste → ESPHome → der Eintrag {proxies} → ⋮ → Neu laden. Das ist ein anderer Fehler, als wenn dieser Host Bluetooth insgesamt nicht mehr hört — dort hilft ein Neuladen der Bluetooth-Integration."
+    },
+    "host_bond_missing": {
+      "title": "Diese Home Assistant-Instanz hat keine nutzbare Kopplung zum Truma-Bedienteil",
+      "description": "Die Verbindung zum Bedienteil kommt zustande, aber jede Nachricht wird abgelehnt, weil diese Home Assistant-Instanz auf dem Bluetooth-Adapter, über den die Sitzung lief, **keine nutzbare Kopplung** hat. Das Bedienteil selbst ist mit hoher Wahrscheinlichkeit in Ordnung — die fehlende Hälfte der Kopplung liegt auf dieser Seite.\n\nDas passiert nach einer Neuinstallation oder Wiederherstellung von Home Assistant, nach dem Löschen der Bluetooth-Daten oder wenn der Adapter ersetzt wurde, der die Kopplung hielt.\n\n**Falls diese Home Assistant-Instanz mehr als einen Bluetooth-Adapter hat:** prüfen Sie, ob der Adapter mit der Kopplung aktiviert ist. Diese Meldung stammt vom Adapter, der gerade benutzt wird — eine Kopplung auf einem anderen, deaktivierten Adapter ist von hier aus nicht sichtbar.\n\nSo koppeln Sie neu:\n\n1. Entfernen Sie am Bedienteil diesen Home Assistant aus der Bluetooth-Geräteliste — oder leeren Sie die Liste (sie fasst nur etwa vier Geräte).\n2. Versetzen Sie das Bedienteil in den Modus zum Hinzufügen eines Geräts.\n3. Öffnen Sie das **⋮**-Menü des Eintrags und wählen Sie **Rekonfigurieren**. Aktivieren Sie **Bestehende Kopplung dieses Hosts verwerfen und erneut versuchen** und senden Sie einmal ab. Eine neue Kopplung dauert am Bedienteil im Anmeldemodus nur wenige Sekunden.\n\nDiese Meldung verschwindet von selbst, sobald wieder Daten übertragen werden."
     }
   },
   "entity": {
@@ -54,9 +101,6 @@
       },
       "error": {
         "name": "Störung"
-      },
-      "gas": {
-        "name": "Gas"
       },
       "heating_active": {
         "name": "Heizung"
@@ -209,6 +253,9 @@
       },
       "faster_water_heating": {
         "name": "Schnelles Wasseraufheizen"
+      },
+      "gas": {
+        "name": "Gas"
       },
       "panel_screensaver": {
         "name": "Bildschirmschoner"

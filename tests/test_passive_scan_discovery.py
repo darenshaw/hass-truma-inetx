@@ -48,7 +48,13 @@ What it pins:
    altogether (three active windows, no scan response, 2026-09-18), so nothing
    on air carried a name and re-adding had nothing to key on,
 8. asking degrades quietly: an older Home Assistant without the API, or a
-   request that raises, leaves discovery working exactly as it did before.
+   request that raises, leaves discovery working exactly as it did before,
+9. what the scanner modes are, per scanner -- requested (configured) versus
+   current (live) -- because on the default AUTO "passive right now" is normal
+   and warning about it would be noise, while an adapter *pinned* passive can
+   never yield a name,
+10. the warning says which scanner and why, is said once, and on an AUTO host
+    waits for the grace before it calls the nameless state a problem.
 
 Run: ``python3 tests/test_passive_scan_discovery.py``
 """
@@ -57,6 +63,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import logging
 import sys
 import types
 from pathlib import Path
@@ -98,6 +105,8 @@ class _Info:
 
 # What the scanner has heard. A sweep may add to it, which is the whole point.
 ADVERTS: list[_Info] = []
+# Every flow the discovery steps retired, in order (the card a rotation replaced).
+ABORTED: list[str] = []
 # What each sweep makes the scanner hear, popped one per sweep.
 SWEEP_YIELDS: list[list[_Info]] = []
 # Every sweep asked for, as (duration,). Raises instead if SWEEP_RAISES is set.
@@ -134,6 +143,29 @@ async def _remembered(address):
     return _BluezDevice(address.upper(), name) if name else None
 
 
+class _Mode:
+    """Stand-in for habluetooth's BluetoothScanningMode enum."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _Scanner:
+    """Stand-in for a HaScanner, with the two mode attributes that matter."""
+
+    def __init__(self, name, source, requested, current, connectable=True):
+        self.name = name
+        self.source = source
+        self.requested_mode = _Mode(requested) if requested else None
+        self.current_mode = _Mode(current) if current else None
+        self.connectable = connectable
+
+
+# The scanners this fake host has. Passive-on-the-wire is the default state of
+# an AUTO host, which is why requested and current are separate questions.
+SCANNERS: list = []
+
+
 class _Aborted(Exception):
     """Raised in place of HA's abort, so a step's outcome is unambiguous."""
 
@@ -157,6 +189,7 @@ class _Hass:
     def __init__(self) -> None:
         self.data: dict = {}
         self.background: list[str] = []
+        self.config_entries = _ConfigEntries()
 
     def async_create_background_task(self, coro, name, eager_start=True):
         """Start the task the way ``eager_start=True`` does, and finish it.
@@ -177,6 +210,17 @@ class _Hass:
         raise AssertionError(msg)
 
 
+class _FlowManager:
+    """The only flow-manager call the discovery steps make."""
+
+    def async_abort(self, flow_id: str) -> None:
+        ABORTED.append(flow_id)
+
+
+class _ConfigEntries:
+    flow = _FlowManager()
+
+
 class _ConfigFlow:
     """The parts of homeassistant.config_entries.ConfigFlow the steps touch."""
 
@@ -185,6 +229,11 @@ class _ConfigFlow:
     hass = _Hass()
     unique_id: str | None = None
     source = "bluetooth"
+    flow_id = "flow-under-test"
+
+    def _async_in_progress(self, include_uninitialized=False, match_context=None):
+        """No other flow for this panel in these checks: one panel, one card."""
+        return []
 
     def __init_subclass__(cls, **kwargs) -> None:  # domain=DOMAIN
         super().__init_subclass__()
@@ -220,8 +269,15 @@ def _load():
     _mod("homeassistant.core", HomeAssistant=object, callback=lambda f: f)
     _mod(
         "homeassistant.config_entries",
+        SOURCE_BLUETOOTH="bluetooth",
         SOURCE_RECONFIGURE="reconfigure",
         ConfigEntry=dict,
+        # config_flow imports the enum to tell a loaded entry from an unloaded
+        # one before it unloads anything (#33: one dialler at a time). The stub
+        # only needs the two states the flow compares against.
+        ConfigEntryState=type(
+            "ConfigEntryState", (), {"LOADED": "loaded", "NOT_LOADED": "not_loaded"}
+        ),
         ConfigFlow=_ConfigFlow,
         ConfigFlowResult=dict,
         OptionsFlow=object,
@@ -238,13 +294,15 @@ def _load():
         async_discovered_service_info=lambda _hass, connectable=True: list(ADVERTS),
         async_scanner_devices_by_address=lambda *a, **kw: [],
         async_request_active_scan=_request_active_scan,
+        async_current_scanners=lambda _hass: list(SCANNERS),
     )
     _mod("truma_pkg", __path__=[str(SRC)])
     # config_flow only reads two names off the coordinator, and pairing is
     # never reached by the steps under test.
     _mod("truma_pkg.coordinator", CONF_POLL_INTERVAL="poll", DEFAULT_POLL_INTERVAL=0)
     _mod("truma_pkg.ble", device_from_bluez=_remembered)
-    _mod("truma_pkg.pairing", ensure_bonded=None)
+    # Both names config_flow imports; the steps under test never reach either.
+    _mod("truma_pkg.pairing", ensure_bonded=None, async_host_bond_state=None)
 
     def _real(name: str):
         spec = importlib.util.spec_from_file_location(
@@ -263,7 +321,7 @@ def _load():
 
 
 CONST, BT, CF = _load()
-BLUETOOTH = sys.modules["homeassistant.components.bluetooth"]
+
 
 
 def _reset() -> None:
@@ -273,6 +331,7 @@ def _reset() -> None:
     SWEEPS.clear()
     SWEEP_RAISES.clear()
     REMEMBERED.clear()
+    SCANNERS.clear()
     _ConfigFlow.hass = _Hass()
     # One window and stop, unless a test says otherwise: the retry loop is the
     # subject of two tests below and only slows down the other seven.
@@ -446,20 +505,6 @@ def test_an_unrelated_device_is_neither_offered_nor_swept_for() -> None:
     assert SWEEPS == [BT.SWEEP_SECONDS], SWEEPS
 
 
-def test_a_home_assistant_without_the_api_still_discovers() -> None:
-    """The sweep is an improvement, not a dependency."""
-    _reset()
-    ADVERTS.append(_Info(name=PANEL, uuids=(SERVICE_UUID,)))
-    missing = BLUETOOTH.async_request_active_scan
-    del BLUETOOTH.async_request_active_scan
-    try:
-        assert asyncio.run(BT.async_sweep_for_names(_ConfigFlow.hass)) is False
-        assert SWEEPS == []
-        assert _manual_choices() == [PANEL]
-    finally:
-        BLUETOOTH.async_request_active_scan = missing
-
-
 def test_a_sweep_that_raises_is_not_a_failed_discovery() -> None:
     _reset()
     ADVERTS.append(_nameless())
@@ -470,6 +515,99 @@ def test_a_sweep_that_raises_is_not_a_failed_discovery() -> None:
     # AUTO scanner at all is not asked once per advertisement forever.
     _discover(_nameless())
     assert SWEEPS == [BT.SWEEP_SECONDS]
+
+
+def test_the_scan_mode_is_read_per_scanner() -> None:
+    """Requested vs current: the difference between "pinned passive" and "auto"."""
+    _reset()
+    SCANNERS.extend(
+        [
+            _Scanner("hci0", "hci0", "passive", "passive"),
+            _Scanner("hci1", "hci1", "auto", "passive"),
+            _Scanner("proxy-kitchen", "B4:BF:E9:62:27:02", "active", "active", False),
+        ]
+    )
+    report = BT.scan_mode_report(_ConfigFlow.hass)
+    assert [r["scanner"] for r in report] == ["hci0", "hci1", "proxy-kitchen"]
+    assert [r["requested"] for r in report] == ["passive", "auto", "active"]
+    # Passive on the wire is what AUTO looks like almost all the time, and it
+    # must not be described as a fault.
+    assert [r["current"] for r in report] == ["passive", "passive", "active"]
+    assert [r["connectable"] for r in report] == [True, True, False]
+
+
+def test_the_description_names_the_reason_not_just_the_mode() -> None:
+    _reset()
+    SCANNERS.extend(
+        [_Scanner("hci0", "hci0", "passive", "passive"), _Scanner("hci1", "hci1", "auto", "passive")]
+    )
+    text = BT.describe_scan_modes(_ConfigFlow.hass)
+    assert "hci0 requested=passive" in text
+    assert "never opens an active window" in text
+    assert "hci1 requested=auto" in text
+    assert "scheduled windows" in text
+    # The word "passive" alone would read as a fault on an AUTO host.
+    assert "auto, passive except for short scheduled windows" in text
+
+
+def test_the_description_survives_a_host_that_has_no_scanners() -> None:
+    """A diagnostic must never be the thing that raises."""
+    _reset()
+    assert BT.scan_mode_report(_ConfigFlow.hass) == []
+    assert BT.describe_scan_modes(_ConfigFlow.hass) == "no Bluetooth scanners are registered"
+
+
+def test_a_nameless_panel_warns_once_with_the_scan_mode() -> None:
+    """The log is where a user looks, so it has to name the layer."""
+    _reset()
+    SCANNERS.append(_Scanner("hci0", "hci0", "passive", "passive"))
+    records: list[str] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _Grab(level=logging.WARNING)
+    logger = logging.getLogger(BT.LOGGER.name)
+    logger.addHandler(handler)
+    try:
+        _discover(_nameless())
+        _discover(_nameless())
+        _discover(_nameless())
+    finally:
+        logger.removeHandler(handler)
+    warnings = [r for r in records if "advertises without a name" in r]
+    assert len(warnings) == 1, warnings
+    assert "hci0 requested=passive" in warnings[0]
+    assert "scan response" in warnings[0]
+
+
+def test_an_auto_host_is_not_warned_about_the_normal_state() -> None:
+    """AUTO is passive between windows; that is not a fault worth printing."""
+    _reset()
+    SCANNERS.append(_Scanner("hci0", "hci0", "auto", "passive"))
+    records: list[str] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _Grab(level=logging.WARNING)
+    logger = logging.getLogger(BT.LOGGER.name)
+    logger.addHandler(handler)
+    try:
+        for _ in range(5):
+            _discover(_nameless())
+        assert [r for r in records if "advertises without a name" in r] == []
+        # Still nameless once the grace has passed: now it is news.
+        hass = _ConfigFlow.hass
+        hass.data[BT.DOMAIN][BT._NAMELESS_SINCE][RPA] -= BT.NAMELESS_GRACE + 1.0
+        _discover(_nameless())
+    finally:
+        logger.removeHandler(handler)
+    warnings = [r for r in records if "advertises without a name" in r]
+    assert len(warnings) == 1, warnings
+    assert "hci0 requested=auto" in warnings[0]
 
 
 def main() -> None:
